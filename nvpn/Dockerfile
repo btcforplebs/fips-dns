@@ -4,7 +4,7 @@ ARG RUNTIME_IMAGE=debian:bookworm-20261005-slim@sha256:7c7b2c966bc9ee8cedfeef67e
 # Declared before the first FROM so the source stage, which checks this
 # commit out, and the builder stage, which stamps it into the versions, share
 # one default. Each stage re-declares it bare to read it.
-ARG NVPN_COMMIT=0c491f3cf896da1c7b74ddb65d090080b8972f14
+ARG NVPN_COMMIT=cfeb27b59ff919feea785eadac66e879bab783bd
 
 FROM alpine/git:v2.54.0@sha256:03228d7ded483b0b3e55e1de7fa660d70d3e1bb432fa7021d29e192640de11aa AS source
 ARG NVPN_REPO=https://github.com/btcforplebs/nostr-vpn.git
