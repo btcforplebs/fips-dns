@@ -23,7 +23,7 @@ services:
         # A full commit SHA, not a branch: the build checks it out exactly and
         # fails if the fetched commit is anything else. Change the pin here,
         # where it is visible, rather than in .env.
-        NVPN_COMMIT: cfeb27b59ff919feea785eadac66e879bab783bd
+        NVPN_COMMIT: a74a2949774aa6735c60a042b3b460949c6f7f74
     container_name: sovereign-dns-nvpn
     logging: *logging
     restart: unless-stopped
@@ -89,7 +89,7 @@ services:
       context: ./nvpn
       args:
         NVPN_REPO: https://github.com/btcforplebs/nostr-vpn.git
-        NVPN_COMMIT: cfeb27b59ff919feea785eadac66e879bab783bd
+        NVPN_COMMIT: a74a2949774aa6735c60a042b3b460949c6f7f74
     container_name: sovereign-dns-web
     logging: *logging
     restart: unless-stopped
