@@ -4,6 +4,12 @@
 node:
   identity:
     persistent: true
+  # With an uplink below, keep the node off Nostr: the peers are dialled
+  # straight by address, so no rendezvous is needed. Uncomment with peers:.
+  # rendezvous:
+  #   nostr:
+  #     enabled: false
+  #     advertise: false
 tun:
   enabled: true
   name: fips0          # fips.nft polices this name; keep them equal
@@ -14,13 +20,17 @@ dns:
 transports:
   udp:
     bind_addr: "0.0.0.0:2121"   # published on the host as FIPS_UDP_PORT (21210)
-# Devices link to this node; it dials nobody. To also join a public FIPS node
-# (so devices can reach this one through the mesh), add it here, for example:
+# Devices link to this node; it dials nobody. To give the server its own
+# uplink, so it never depends on a phone to reach the mesh, let it dial one or
+# more nodes straight by address (no port forward, nothing announced), and
+# turn rendezvous off under node: above. The alias must be a valid hostname:
+# letters, digits and hyphens only, no spaces, dots or underscores.
+# Example, with placeholder values:
 # peers:
 #   - npub: "npub1..."
-#     alias: "public-node"
+#     alias: "my-uplink"
 #     addresses:
 #       - transport: udp
-#         addr: "node.example.org:2121"
+#         addr: "uplink.example.org:2121"
 #     connect_policy: auto_connect
 peers: []
