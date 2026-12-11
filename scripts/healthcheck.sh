@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Acceptance checks for a *running* sovereign-dns stack.
+# Acceptance checks for a *running* fips-dns stack.
 #
 # Answers the question "is this thing actually doing what it claims?" rather
 # than "are the containers up?". Every check here corresponds to a promise the
 # stack makes: recursion instead of forwarding, real DNSSEC validation, real
-# filtering, a resolver reachable only over the mesh, a control panel reachable
-# only from this machine.
+# filtering, a resolver reachable only over the mesh and only by allowed devices,
+# admin pages reachable only from this computer.
 #
 #   bash scripts/healthcheck.sh              # read-only, safe any time
 #   bash scripts/healthcheck.sh --disruptive # also runs the leak test, which
@@ -17,11 +17,14 @@ set -uo pipefail
 DISRUPTIVE=0
 [[ "${1:-}" == "--disruptive" ]] && DISRUPTIVE=1
 
-NVPN=sovereign-dns-nvpn
-PIHOLE=sovereign-dns-pihole
-UNBOUND=sovereign-dns-unbound
-WEB=sovereign-dns-web
-UNBOUND_IP=172.28.53.11
+cd "$(dirname "$0")/.."
+NETNS=fips-dns-netns
+FIPS=fips-dns
+PIHOLE=fips-dns-pihole
+UNBOUND=fips-dns-unbound
+HUB=fips-dns-hub
+# Unbound listens on loopback port 5335 inside the shared namespace.
+UNBOUND_IP=127.0.0.1
 
 PASS=0
 FAIL=0
@@ -32,10 +35,15 @@ bad()  { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; [[ -n "${2:-}" ]] && printf 
 skip() { printf '  \033[33mSKIP\033[0m  %s\n' "$1"; SKIP=$((SKIP + 1)); }
 head_() { printf '\n\033[1m%s\033[0m\n' "$1"; }
 
-# Query helper: runs dig inside the nvpn container, which is also Pi-hole's
-# network namespace, so "the mesh IP" means the same thing here as it does to a
-# real mesh client.
-dig_() { docker exec "$NVPN" dig "$@" 2>/dev/null; }
+# Query helper: runs dig inside the namespace owner, whose network namespace
+# Pi-hole, Unbound and the FIPS daemon share, so "the mesh address" means the
+# same thing here as it does to a device. Asking 127.0.0.1 means Unbound
+# (port 5335); any other address means Pi-hole on port 53.
+dig_() {
+  local a port=53
+  for a in "$@"; do [[ "$a" == "@$UNBOUND_IP" ]] && port=5335; done
+  docker exec "$NETNS" dig -p "$port" "$@" 2>/dev/null
+}
 
 # Runs a command with a deadline, so a stuck `docker exec` fails the check
 # instead of hanging it. macOS has no coreutils `timeout`; perl's alarm does
@@ -81,15 +89,15 @@ fresh_() {
 
 head_ "Containers"
 # Running is not enough: a container whose own health check has gone red is
-# still "running". Containers without a health check (the panel) only need to
-# be up. A container that is down skips the behavioural checks below; one that
-# is up but not healthy fails here and the checks below still run, to say why.
+# still "running". A container that is down skips the behavioural checks
+# below; one that is up but not healthy fails here and the checks below still
+# run, to say why.
 DOWN=0
-for c in "$NVPN" "$WEB" "$PIHOLE" "$UNBOUND"; do
+for c in "$NETNS" "$FIPS" "$UNBOUND" "$PIHOLE" "$HUB"; do
   read -r state health < <(docker inspect -f \
     '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null)
   if [[ "${state:-}" != "running" ]]; then
-    bad "$c is not running" "state: ${state:-not found}"
+    bad "$c is not running" "state: ${state:-not found}. Try: docker compose up -d"
     DOWN=$((DOWN + 1))
   elif [[ "$health" == "healthy" ]]; then
     ok "$c is running and healthy"
@@ -109,7 +117,7 @@ fi
 
 head_ "Layer 1 — Unbound: recursion, not forwarding"
 
-# The whole sovereignty claim. A `forward-zone` or `stub-zone` anywhere in
+# The whole privacy claim. A `forward-zone` or `stub-zone` anywhere in
 # Unbound's config (a base image change, a stray mount, an edit) sends every
 # query to a third party while everything else still looks perfectly healthy.
 # So does a `root-hints:` file: our config uses Unbound's built-in hints, and
@@ -143,7 +151,7 @@ if [[ $rc -ne 0 ]]; then
 elif [[ -z "$forwarders" ]]; then
   ok "no forward-zone, stub-zone, root-hints, dnstap or redis cache configured (Unbound recurses from the root)"
 else
-  bad "Unbound config sends lookups off the box (forwarder, foreign roots, dnstap or remote cache)" \
+  bad "Unbound config sends lookups to someone else (forwarder, foreign roots, dnstap or remote cache)" \
       "$(echo "$forwarders" | tr '\n' ' ')"
 fi
 
@@ -152,7 +160,7 @@ fi
 # means it sees the forwarder's. Informational — the answer varies by ISP, so
 # it prints rather than asserts.
 egress=$(docker exec "$UNBOUND" sh -lc \
-  'drill @127.0.0.1 o-o.myaddr.l.google.com TXT 2>/dev/null | awk "/^o-o.myaddr/ {print \$5}"' 2>/dev/null | tr -d '"')
+  'drill -p 5335 @127.0.0.1 o-o.myaddr.l.google.com TXT 2>/dev/null | awk "/^o-o.myaddr/ {print \$5}"' 2>/dev/null | tr -d '"')
 if [[ -n "$egress" ]]; then
   printf '  \033[36mINFO\033[0m  resolver egress seen by an authoritative NS: %s\n' "$egress"
   printf '        (should be your own public IP — a Cloudflare/Google IP means forwarding)\n'
@@ -189,140 +197,119 @@ fi
 
 head_ "Layer 2 — Pi-hole: filtering and upstream chain"
 
-# Pi-hole runs inside nvpn's network namespace, and that binding does not
-# survive nvpn being restarted or recreated. When it breaks, Pi-hole is left in
-# a namespace with nothing but loopback: it still reports healthy, still
-# answers on 127.0.0.1, and DNS is dead for every real client. Comparing the
-# namespaces catches it directly rather than inferring it from symptoms.
-nvpn_ns=$(docker exec "$NVPN" sh -lc 'readlink /proc/self/ns/net' 2>/dev/null)
-pihole_ns=$(docker exec "$PIHOLE" sh -lc 'readlink /proc/self/ns/net' 2>/dev/null)
-if [[ -n "$nvpn_ns" && "$nvpn_ns" == "$pihole_ns" ]]; then
-  ok "Pi-hole shares nvpn's network namespace"
-else
-  bad "Pi-hole is orphaned from nvpn's network namespace — DNS is down for every client" \
-      "recreate it: docker compose up -d --force-recreate pihole"
-fi
+# Pi-hole, Unbound and the daemon all live in the namespace owner's network
+# namespace. If one of them were left in an old one (the trap the namespace
+# owner exists to prevent), it would still look healthy and answer on
+# loopback while DNS is dead for every device. Compare the namespaces
+# directly rather than inferring it from symptoms.
+owner_ns=$(docker exec "$NETNS" readlink /proc/self/ns/net 2>/dev/null)
+for c in "$FIPS" "$UNBOUND" "$PIHOLE"; do
+  ns=$(docker exec "$c" readlink /proc/self/ns/net 2>/dev/null)
+  if [[ -n "$owner_ns" && "$ns" == "$owner_ns" ]]; then
+    ok "$c shares the namespace owner's network namespace"
+  else
+    bad "$c is NOT in the namespace owner's network namespace — DNS is down for every device" \
+        "fix: docker compose up -d --force-recreate fips unbound pihole"
+  fi
+done
 
-MESH_IP=$(docker exec "$NVPN" sh -lc \
-  "ip -4 -o addr show utun100 2>/dev/null | awk '{print \$4}' | cut -d/ -f1" 2>/dev/null)
+MESH_IP=$(docker exec "$NETNS" ip -6 -o addr show dev fips0 scope global 2>/dev/null | awk '{ print $4 }' | cut -d/ -f1 | head -n1)
 if [[ -z "$MESH_IP" ]]; then
-  bad "no mesh IP on utun100 — the tunnel is not up"
-  MESH_IP=""
+  bad "no mesh address on fips0 — the FIPS daemon has not brought its tunnel up" "see: docker compose logs fips"
 else
-  ok "mesh IP assigned: $MESH_IP"
-fi
-
-if [[ -n "$MESH_IP" ]]; then
+  ok "mesh address on fips0: $MESH_IP"
   if resolves_ "$MESH_IP" example.com; then
     ok "Pi-hole answers on the mesh address"
   else
-    bad "Pi-hole did not answer on $MESH_IP — mesh clients cannot resolve"
+    bad "Pi-hole did not answer on $MESH_IP — devices cannot resolve"
   fi
-
   if fresh_ "$MESH_IP"; then
     ok "a never-seen name resolves through the mesh address"
   else
     bad "a never-seen name does not resolve through $MESH_IP" \
-        "cached names can still answer for up to an hour (serve-expired)"
+        "Pi-hole answers, but the chain to Unbound is broken"
   fi
-
   blocked=$(dig_ +short "@$MESH_IP" doubleclick.net A | head -1)
-  if [[ "$blocked" == "0.0.0.0" || "$blocked" == "::" || -z "$blocked" ]]; then
+  if [[ -z "$blocked" || "$blocked" == "0.0.0.0" ]]; then
     ok "known ad domain is blocked (doubleclick.net -> ${blocked:-NXDOMAIN})"
   else
     bad "doubleclick.net resolved to $blocked — filtering is not active"
   fi
-
-  # DNSSEC has to survive the hop through Pi-hole, not just work in isolation.
   if dig_ +dnssec "@$MESH_IP" cloudflare.com A | grep -q 'flags:.* ad'; then
-    ok "DNSSEC survives the full chain (client -> Pi-hole -> Unbound)"
+    ok "DNSSEC survives the full chain (device -> Pi-hole -> Unbound)"
   else
-    bad "ad flag lost through Pi-hole — validation is not reaching clients"
+    bad "ad flag lost through Pi-hole — validation is not reaching devices"
   fi
 fi
 
-upstreams=$(docker exec "$PIHOLE" sh -lc \
-  'sed -n "/^\s*upstreams\s*=/,/]/p" /etc/pihole/pihole.toml' 2>/dev/null)
-if grep -q "$UNBOUND_IP" <<<"$upstreams" && ! grep -qE '"(8\.8\.|1\.1\.1|9\.9\.9|208\.67)' <<<"$upstreams"; then
+upstreams=$(docker exec "$PIHOLE" pihole-FTL --config dns.upstreams 2>/dev/null)
+if [[ "$(echo "$upstreams" | tr -d '[] \n')" == "127.0.0.1#5335" ]]; then
   ok "Pi-hole's only upstream is Unbound"
 else
   bad "Pi-hole has an upstream other than Unbound" "$(echo "$upstreams" | tr -d '\n ')"
 fi
 
-# Port 53 must be bound to the mesh interface only. A wildcard bind would make
-# this an open resolver to anything that can reach the host.
-# Field position for the local address differs between ss invocations (the
-# Netid column only appears when more than one protocol is selected), so scan
-# every field rather than assuming a column.
-listeners=$(docker exec "$NVPN" sh -lc \
-  'ss -lnu 2>/dev/null | awk "{for (i = 1; i <= NF; i++) if (\$i ~ /:53\$/) print \$i}"' 2>/dev/null)
-if grep -q '0\.0\.0\.0:53' <<<"$listeners"; then
-  bad "Pi-hole is listening on 0.0.0.0:53 — it is an open resolver" "$(echo "$listeners" | tr '\n' ' ')"
-elif grep -q "${MESH_IP}:53" <<<"$listeners"; then
-  ok "port 53 is bound to the mesh address only"
+# With listeningMode NONE and bind-dynamic, dnsmasq binds each address of
+# fips0 and eth0 one at a time. A wildcard 0.0.0.0:53 or [::]:53 would answer
+# on every interface the namespace ever gets.
+listeners=$(docker exec "$NETNS" sh -c "ss -lnu 2>/dev/null | awk '{ print \$4 }' | grep -E ':53\$'" 2>/dev/null)
+if grep -qE '^(0\.0\.0\.0|\*|\[::\]|::):53$' <<<"$listeners"; then
+  bad "Pi-hole is listening on a wildcard address — it would answer on any interface" "$(echo "$listeners" | tr '\n' ' ')"
+elif [[ -n "$MESH_IP" ]] && grep -qF "$MESH_IP" <<<"$listeners"; then
+  ok "port 53 is bound to fips0 and the stack's own bridge only"
 else
   bad "port 53 is not bound to the mesh address" "$(echo "$listeners" | tr '\n' ' ')"
 fi
 
-head_ "Layer 3 — NostrVPN: network state and override"
+head_ "Layer 3 — FIPS: the node, the firewall and the allow list"
 
-status=$(docker exec "$NVPN" nvpn status --json --discover-secs 0 2>/dev/null)
-
-if grep -q '"running": true' <<<"$status"; then
-  ok "daemon is running"
+if docker exec "$FIPS" pgrep -x fips >/dev/null 2>&1; then
+  ok "the FIPS daemon is running"
 else
-  bad "daemon is not running"
+  bad "the FIPS daemon is not running" "see: docker compose logs fips"
+fi
+node=$(docker exec "$HUB" /hub node 2>/dev/null | head -n1)
+if [[ -n "$node" ]]; then
+  ok "this node: $(cut -f1 <<<"$node")"
+else
+  bad "this node has no key yet (cfg/fips/fips.pub is missing)" "the daemon makes it on first start; see: docker compose logs fips"
 fi
 
-if grep -q '"override": true' <<<"$status"; then
-  ok "network DNS override is on"
+# Default-deny is the only thing between the mesh and port 53. The table must
+# be loaded, scoped to fips0, and end in a drop.
+table=$(docker exec "$NETNS" nft list table inet fips 2>/dev/null)
+if [[ -z "$table" ]]; then
+  bad "the fips firewall table is not loaded — fips0 is unfiltered" "fix: docker compose restart netns"
+elif grep -q 'iifname != "fips0" return' <<<"$table" && grep -qE 'counter packets [0-9]+ bytes [0-9]+ drop' <<<"$table"; then
+  ok "fips0 is default-deny (upstream fips.nft loaded)"
 else
-  bad "network DNS override is off — members will use their own resolvers"
+  bad "the fips firewall table is loaded but is not default-deny on fips0" "$(grep -E 'iifname|drop' <<<"$table" | tr -s ' ' | tr '\n' ' ')"
 fi
 
-if grep -q '"role": "nameserver"' <<<"$status"; then
-  ok "this node is the network's nameserver"
+allowed=$(docker exec "$HUB" /hub allow list 2>/dev/null | grep -c . || true)
+in_table=$(grep -oE 'fd[0-9a-f]{2}:[0-9a-f:]+' <<<"$table" | sort -u | grep -c . || true)
+if [[ "${allowed:-0}" -eq 0 ]]; then
+  skip "no devices allowed yet (add one: bash scripts/allow.sh add <npub> <name>)"
+elif [[ "$allowed" -eq "$in_table" ]]; then
+  ok "all $allowed allowed device(s) are in the loaded firewall table"
 else
-  bad "this node is not the network's DNS node"
+  bad "the allow list has $allowed device(s) but the loaded table has $in_table" \
+      "the namespace owner reloads within 2 s; if this stays, see: docker compose logs netns"
 fi
 
-# A device only actually gets sovereign DNS if the mesh can carry packets to
-# it. The daemon's own reachability count is the honest measure here: a peer
-# can be a fully approved roster member and still have no working path, which
-# looks identical to "working" from the container's side. Parsed from the text
-# status rather than the JSON, which repeats each peer under several keys.
-peer_line=$(docker exec "$NVPN" nvpn status --discover-secs 0 2>/dev/null | grep -E '^peers: ')
-peer_total=$(grep -oE '[0-9]+ total' <<<"$peer_line" | cut -d' ' -f1)
-peer_reachable=$(grep -oE '[0-9]+ reachable' <<<"$peer_line" | cut -d' ' -f1)
-if [[ -z "${peer_total:-}" || "$peer_total" == "0" ]]; then
-  skip "no other devices in the network yet (nothing to propagate to)"
-elif [[ "$peer_reachable" == "$peer_total" ]]; then
-  ok "all $peer_total member device(s) reachable over the mesh"
+head_ "Exposure"
+admin=$(docker port "$NETNS" 80/tcp 2>/dev/null)
+if [[ -z "$admin" ]]; then
+  bad "Pi-hole's admin page has no published port"
+elif grep -qvE '^127\.0\.0\.1:' <<<"$admin"; then
+  bad "Pi-hole's admin page is published beyond this computer" "$(echo "$admin" | tr '\n' ' ')"
 else
-  bad "only ${peer_reachable}/${peer_total} member devices are reachable over the mesh" \
-      "unreachable devices cannot use this resolver — check that their VPN is connected"
-  docker exec "$NVPN" nvpn status --discover-secs 0 2>/dev/null \
-    | grep -E '^\s+[✓✗]' | sed 's/^/        /'
+  ok "Pi-hole's admin page is published to this computer only ($admin)"
 fi
-
-head_ "Control panel exposure"
-
-ports=$(docker port "$WEB" 2>/dev/null)
-if grep -qE '^\s*8081/tcp -> 127\.0\.0\.1:' <<<"$ports"; then
-  ok "panel is published to localhost only"
-elif [[ -z "$ports" ]]; then
-  bad "panel has no published port"
+if docker port "$NETNS" 2>/dev/null | grep -qE '^53/'; then
+  bad "port 53 is published from the shared namespace — Pi-hole would answer the home network unfiltered"
 else
-  bad "panel is published beyond localhost — it has NO login of its own" "$(echo "$ports" | tr '\n' ' ')"
-fi
-
-web_port=$(grep -oE '127\.0\.0\.1:[0-9]+' <<<"$ports" | head -1 | cut -d: -f2)
-if [[ -n "$web_port" ]]; then
-  if [[ "$(curl -s -m 5 "http://127.0.0.1:${web_port}/api/health" 2>/dev/null)" == "ok" ]]; then
-    ok "panel is serving live daemon data (port $web_port)"
-  else
-    bad "panel is not answering on 127.0.0.1:${web_port}"
-  fi
+  ok "port 53 is not published from the shared namespace (devices reach it over FIPS)"
 fi
 
 if [[ $DISRUPTIVE -eq 1 && -n "$MESH_IP" ]]; then

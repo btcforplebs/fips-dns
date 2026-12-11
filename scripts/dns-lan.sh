@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Let your router use this box as the DNS server for the whole house, or stop.
+# Let your router use this server as the DNS server for the whole house, or stop.
 # Every device on the home network (TVs and guests too) then gets Pi-hole's
-# blocking with no app on it. Best on a box that is always on, like a Pi.
+# blocking with no app on it. Best on a server that is always on, like a Pi.
 #
-#   bash scripts/dns-lan.sh on      answer DNS on this box's home-network
+#   bash scripts/dns-lan.sh on      answer DNS on this server's home-network
 #                                   address (port 53), then print what to type
 #                                   into the router
 #   bash scripts/dns-lan.sh off     stop answering the home network (the
@@ -11,23 +11,23 @@
 #   bash scripts/dns-lan.sh status  is it on, and does a lookup through it work
 #
 # --no-restart: only write .env.
-# SOVEREIGN_DNS_LAN_IP: the address to answer on, instead of the one found.
-# SOVEREIGN_DNS_LAN_DESKTOP=1: turn it on under Docker Desktop anyway (below).
+# FIPS_DNS_LAN_IP: the address to answer on, instead of the one found.
+# FIPS_DNS_LAN_DESKTOP=1: turn it on under Docker Desktop anyway (below).
 #
 # Never forward port 53 on the router. On Linux (a Raspberry Pi, a Linux
 # server) only private (home-network) senders get answers (hub/dnslan.go), and
 # that holds even through a port forward. On Docker Desktop (macOS, Windows)
-# no sender check is possible: Docker Desktop hands the box every query from
+# no sender check is possible: Docker Desktop hands the server every query from
 # its own private address, so a port forward there would make an open
 # resolver for the whole internet. That is why `on` refuses under Docker
-# Desktop unless SOVEREIGN_DNS_LAN_DESKTOP=1.
+# Desktop unless FIPS_DNS_LAN_DESKTOP=1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=lib/lan-ip.sh
 source scripts/lib/lan-ip.sh
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
-[[ -f .env ]] || die "No .env here. Run this from the sovereign-dns folder the installer made."
+[[ -f .env ]] || die "No .env here. Run this from the fips-dns folder the installer made."
 
 mode=${1:-}
 restart=1
@@ -53,7 +53,7 @@ set_env() {
 
 is_on() { env_value COMPOSE_PROFILES | tr ',' '\n' | grep -qx 'dns-lan'; }
 
-# A real lookup through the published port, from this box. Proves the whole
+# A real lookup through the published port, from this server. Proves the whole
 # path: the port, the forwarder and Pi-hole behind it.
 lookup_works() {
   local ip=$1
@@ -78,17 +78,17 @@ router_steps() {
   local ip=$1
   cat <<EOF
 
-Now tell your router to hand out this box as DNS:
+Now tell your router to hand out this server as DNS:
   1. In the router's settings, find DHCP reservation (or "fixed IP") and
-     reserve ${ip} for this box, so its address never changes.
+     reserve ${ip} for this server, so its address never changes.
   2. Find the DNS setting (eero: Settings -> Network settings -> DNS) and
      enter ${ip}.
-     For a second DNS, use your other DNS box's home address, or leave it
+     For a second DNS, use your other DNS server's home address, or leave it
      empty. Never Google or Cloudflare: devices quietly use it and skip
      the blocking.
   3. Devices pick it up when they rejoin the Wi-Fi (or after a restart).
 
-If this box is off, nobody in the house can load websites. Keep it on.
+If this server is off, nobody in the house can load websites. Keep it on.
 EOF
 }
 
@@ -97,18 +97,18 @@ docker_desktop() { docker info --format '{{.OperatingSystem}}' 2>/dev/null | gre
 # What Docker Desktop costs, said before anything changes.
 desktop_warning() {
   cat <<'WARN'
-WARNING: this box runs Docker Desktop (macOS or Windows).
+WARNING: this server runs Docker Desktop (macOS or Windows).
 
-Docker Desktop hands this box every DNS query from its own private address,
-so the box cannot tell your home network from the internet:
+Docker Desktop hands this server every DNS query from its own private address,
+so the server cannot tell your home network from the internet:
   - If port 53 is ever forwarded on your router, anyone on the internet can
-    use this box as a DNS server, and it cannot refuse them.
+    use this server as a DNS server, and it cannot refuse them.
   - Pi-hole sees the whole house as one device: its log shows one client,
     and its limit of 5000 lookups a minute applies to every device at once.
     A busy house can reach it, and then Pi-hole refuses lookups and nobody
     can load websites, with nothing on screen to say why.
 
-A Linux box (a Raspberry Pi, say) has none of these problems. It is the
+A Linux computer (a Raspberry Pi, say) has none of these problems. It is the
 better home for home-network DNS.
 WARN
 }
@@ -117,19 +117,19 @@ case "$mode" in
   on)
     if docker_desktop; then
       desktop_warning
-      if [[ "${SOVEREIGN_DNS_LAN_DESKTOP:-}" != 1 ]]; then
+      if [[ "${FIPS_DNS_LAN_DESKTOP:-}" != 1 ]]; then
         echo
         echo "Nothing was changed. To turn it on here anyway, run:"
-        echo "    SOVEREIGN_DNS_LAN_DESKTOP=1 bash scripts/dns-lan.sh on"
+        echo "    FIPS_DNS_LAN_DESKTOP=1 bash scripts/dns-lan.sh on"
         exit 1
       fi
       echo
-      echo "SOVEREIGN_DNS_LAN_DESKTOP=1: turning it on anyway. Never forward port 53."
+      echo "FIPS_DNS_LAN_DESKTOP=1: turning it on anyway. Never forward port 53."
       echo
     fi
-    ip=${SOVEREIGN_DNS_LAN_IP:-$(lan_ip)}
+    ip=${FIPS_DNS_LAN_IP:-$(lan_ip)}
     [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-      || die "Could not find this box's home-network address. Set SOVEREIGN_DNS_LAN_IP=<address> and run again."
+      || die "Could not find this server's home-network address. Set FIPS_DNS_LAN_IP=<address> and run again."
     profiles=$(other_profiles)
     set_env "COMPOSE_PROFILES=${profiles:+$profiles,}dns-lan" "DNS_LAN_BIND=${ip}"
     if [[ "$restart" == 1 ]]; then
@@ -160,7 +160,7 @@ case "$mode" in
     if [[ "$restart" == 1 ]]; then
       echo "Change your router's DNS back first, or the house loses DNS now."
       docker compose rm -sf dns-lan >/dev/null
-      echo "Home-network DNS is off. The mesh still uses this box as before."
+      echo "Home-network DNS is off. The mesh still uses this server as before."
     fi
     ;;
   status)

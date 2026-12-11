@@ -1,5 +1,5 @@
 # Decoy names mixed into every check (design note 6.1 step 4), so a public
-# resolver cannot tell which name the box actually looked up. Widely used
+# resolver cannot tell which name the server actually looked up. Widely used
 # sites, so a decoy looks like ordinary traffic. Replace with a larger
 # popular-names list (e.g. Tranco) when one is pinned into the build.
 www.google.com

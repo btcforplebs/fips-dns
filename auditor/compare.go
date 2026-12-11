@@ -32,7 +32,7 @@ func compare(w1, w2 Answer, asn ASNLookup) Verdict {
 		return Verdict{Inconclusive, "a witness returned SERVFAIL"}
 	}
 	if w1.Rcode != w2.Rcode {
-		return Verdict{Disagree, fmt.Sprintf("rcode differs: box %s, public %s", rcodeName(w1.Rcode), rcodeName(w2.Rcode))}
+		return Verdict{Disagree, fmt.Sprintf("rcode differs: server %s, public %s", rcodeName(w1.Rcode), rcodeName(w2.Rcode))}
 	}
 	if w1.Rcode != rcodeNoError {
 		return Verdict{Agree, "same rcode " + rcodeName(w1.Rcode)}
@@ -41,9 +41,9 @@ func compare(w1, w2 Answer, asn ASNLookup) Verdict {
 	case len(w1.Addrs) == 0 && len(w2.Addrs) == 0:
 		return Verdict{Agree, "both have no addresses"}
 	case len(w1.Addrs) == 0:
-		return Verdict{Disagree, "box has no addresses, public resolver does"}
+		return Verdict{Disagree, "server has no addresses, public resolver does"}
 	case len(w2.Addrs) == 0:
-		return Verdict{Disagree, "box has addresses, public resolver has none"}
+		return Verdict{Disagree, "server has addresses, public resolver has none"}
 	}
 	for _, a := range w1.Addrs {
 		if slices.Contains(w2.Addrs, a) {
@@ -63,7 +63,7 @@ func compare(w1, w2 Answer, asn ASNLookup) Verdict {
 			return Verdict{Agree, fmt.Sprintf("different addresses, same owner network AS%d", n)}
 		}
 	}
-	return Verdict{Disagree, fmt.Sprintf("different owner networks: box AS%v, public AS%v", s1, s2)}
+	return Verdict{Disagree, fmt.Sprintf("different owner networks: server AS%v, public AS%v", s1, s2)}
 }
 
 func asnSet(addrs []netip.Addr, asn ASNLookup) ([]uint32, error) {

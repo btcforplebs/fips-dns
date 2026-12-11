@@ -1,1 +1,9 @@
 .env
+.DS_Store
+# Made on first start and kept: this node's identity.
+cfg/fips/fips.key
+cfg/fips/fips.pub
+# The real allow list and the firewall drop-in the hub writes from it.
+cfg/allow.list
+cfg/fips/fips.d/*.nft
+cfg/fips/fips.d/forward/

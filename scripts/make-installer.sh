@@ -80,12 +80,12 @@ b64_decode() {
 render_installer() {
   cat << 'HEADER'
 #!/usr/bin/env bash
-# Sovereign-DNS one-shot installer.
+# FIPS DNS one-shot installer.
 #
 # GENERATED FILE — do not edit by hand. The payload below IS the repo tree;
 # change repo files and run scripts/make-installer.sh to regenerate.
 #
-# What it does: checks Docker, unpacks the whole stack into ./sovereign-dns,
+# What it does: checks Docker, unpacks the whole stack into ./fips-dns,
 # asks for one password, builds, starts, and hands you a dashboard URL.
 set -euo pipefail
 
@@ -100,7 +100,7 @@ die() { printf '\n%s\n' "$*" >&2; exit 1; }
 docker_link="https://docs.docker.com/get-docker/"
 # Docker's apt signing key, as Docker publishes it
 # (https://docs.docker.com/engine/install/ubuntu/). The file fetched over TLS
-# is trusted by apt for every package on the box, so it is checked against this
+# is trusted by apt for every package on this computer, so it is checked against this
 # before apt is told to use it: it must hold exactly this one key.
 docker_key_fingerprint="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
 docker_key_is_docker_s() {
@@ -163,7 +163,7 @@ if ! command -v docker >/dev/null 2>&1; then
     die "Docker isn't installed. Get Docker Desktop first: $docker_link
 Then run this script again."
   fi
-  printf '\nDocker isn'"'"'t installed, and this box needs it. Install it now? [Y/n] '
+  printf '\nDocker isn'"'"'t installed, and FIPS DNS needs it. Install it now? [Y/n] '
   answer=""
   read -r answer || answer=no
   case "$answer" in
@@ -178,9 +178,9 @@ fi
 docker_err=$(docker info 2>&1 >/dev/null || true)
 if [[ "$(uname -s)" == Linux && $(id -u) -ne 0 ]] && grep -qi 'permission denied' <<<"$docker_err" &&
    id -nG "$(id -un)" 2>/dev/null | tr ' ' '\n' | grep -qx docker &&
-   ! id -nG | tr ' ' '\n' | grep -qx docker && [[ -z "${SOVEREIGN_DNS_IN_DOCKER_GROUP:-}" ]]; then
+   ! id -nG | tr ' ' '\n' | grep -qx docker && [[ -z "${FIPS_DNS_IN_DOCKER_GROUP:-}" ]]; then
   self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-  exec sg docker -c "SOVEREIGN_DNS_IN_DOCKER_GROUP=1 $(printf '%q ' bash "$self" "$@")"
+  exec sg docker -c "FIPS_DNS_IN_DOCKER_GROUP=1 $(printf '%q ' bash "$self" "$@")"
 fi
 docker info >/dev/null 2>&1 || die "Docker is installed but not running.
 Open Docker Desktop (or start the docker service), wait until it says it's running, then run this script again."
@@ -189,12 +189,12 @@ Update Docker Desktop (or install docker-compose-plugin), then run this script a
 
 # The stack publishes these localhost ports. If another program already holds
 # one, say so now in plain language instead of failing mid-build. A previous
-# sovereign-dns install holding them is fine — compose reuses its containers.
-if command -v nc >/dev/null 2>&1 && ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^sovereign-dns-'; then
-  for port in 8080 8082 8083; do  # 8081 too only with the opt-in docs profile
+# fips-dns install holding them is fine — compose reuses its containers.
+if command -v nc >/dev/null 2>&1 && ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^fips-dns'; then
+  for port in 8080 8053; do  # 8081 too only with the opt-in docs profile
     if nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
       die "Port $port is already in use by another program on this computer.
-Close whatever is using it (or run this script once, then edit the *_PORT values in sovereign-dns/.env) and try again."
+Close whatever is using it (or run this script once, then edit the *_PORT values in fips-dns/.env) and try again."
     fi
   done
 fi
@@ -203,28 +203,43 @@ if printf 'QQo=' | base64 -d >/dev/null 2>&1; then dec() { base64 -d; }; else de
 payload_line=$(awk '/^__PAYLOAD_BELOW__$/ { print NR + 1; exit }' "$0")
 [[ -n "$payload_line" ]] || die "This installer file is truncated — re-download it and run again."
 
-if [[ -d sovereign-dns ]]; then
-  echo "Existing ./sovereign-dns found — refreshing its stack files. Your .env, password, and data are kept."
+if [[ -d fips-dns ]]; then
+  echo "Existing ./fips-dns found — refreshing its stack files. Your .env, password, node key, allow list and data are kept."
   # An earlier run with sudo leaves files this user cannot overwrite, and tar
   # would stop halfway through the update. Say so before touching anything.
   blocked=$( { echo .; tail -n +"$payload_line" "$0" | dec | tar -tf -; } | while IFS= read -r f; do
-    f="sovereign-dns/${f#./}"; f="${f%/}"
+    f="fips-dns/${f#./}"; f="${f%/}"
     if [[ -e "$f" && ! -w "$f" ]]; then echo "  $f"; fi
   done | awk 'NR <= 5')
-  [[ -z "$blocked" ]] || die "Some files in ./sovereign-dns belong to another user (probably an earlier install
+  [[ -z "$blocked" ]] || die "Some files in ./fips-dns belong to another user (probably an earlier install
 run with sudo), so they can't be updated:
 $blocked
 Make them yours again, then paste the install line again:
-  sudo chown -R \"$(id -un)\" sovereign-dns"
+  sudo chown -R \"$(id -un)\" fips-dns"
 fi
-mkdir -p sovereign-dns
+mkdir -p fips-dns
 # tar -x adds and overwrites files but never deletes one. A prebuilt override
-# left by an older installer would pin an older nvpn than this payload ships,
+# left by an older installer would pin older images than this payload ships,
 # so it goes before unpacking; the payload brings it back if it has one.
-rm -f sovereign-dns/docker-compose.prebuilt.yml
+rm -f fips-dns/docker-compose.prebuilt.yml
+# The node config is yours once installed (you may have added peers to it):
+# keep it across updates. The payload's copy only lands on a first install.
+kept_yaml=""
+if [[ -f fips-dns/cfg/fips/fips.yaml ]]; then
+  kept_yaml=$(mktemp)
+  cp fips-dns/cfg/fips/fips.yaml "$kept_yaml"
+fi
 
-tail -n +"$payload_line" "$0" | dec | tar -xf - -C sovereign-dns
-cd sovereign-dns
+tail -n +"$payload_line" "$0" | dec | tar -xf - -C fips-dns
+if [[ -n "$kept_yaml" ]]; then
+  if ! cmp -s "$kept_yaml" fips-dns/cfg/fips/fips.yaml; then
+    cp fips-dns/cfg/fips/fips.yaml fips-dns/cfg/fips/fips.yaml.new
+    echo "Kept your cfg/fips/fips.yaml; this version's default is next to it as fips.yaml.new."
+  fi
+  cat "$kept_yaml" > fips-dns/cfg/fips/fips.yaml
+  rm -f "$kept_yaml"
+fi
+cd fips-dns
 
 if [[ ! -f .env ]]; then
   echo
@@ -251,37 +266,17 @@ if [[ ! -f .env ]]; then
     if [[ "$PIHOLE_PASSWORD" == *"'"* ]]; then echo "Please pick one without a ' (single quote) in it."; continue; fi
     break
   done
+  host_addr=$( { source scripts/lib/lan-ip.sh && lan_ip; } 2>/dev/null || true)
   (umask 077; cat > .env) << ENV
 PIHOLE_PASSWORD='${PIHOLE_PASSWORD}'
 TZ=UTC
-PIHOLE_WEB_PORT=80
 HUB_PORT=8080
+PIHOLE_ADMIN_PORT=8053
+FIPS_UDP_PORT=21210
+FIPS_DNS_HOST_ADDR=${host_addr}
 DOCS_PORT=8081
-WEB_UI_PORT=8082
-NVPN_TUN_IFACE=utun100
-SOVEREIGN_DNS_LOG=info
+FIPS_DNS_LOG=info
 ENV
-fi
-
-# Older installs wrote RUST_LOG here. The stack now reads SOVEREIGN_DNS_LOG,
-# because compose lets a RUST_LOG in the caller's shell override .env. Carry
-# the value over so a deliberate setting survives, unless one is already set.
-if grep -q '^RUST_LOG=' .env; then
-  if grep -q '^SOVEREIGN_DNS_LOG=' .env; then
-    (umask 077; grep -v '^RUST_LOG=' .env > .env.tmp || true) && cat .env.tmp > .env && rm -f .env.tmp
-  else
-    (umask 077; sed 's/^RUST_LOG=/SOVEREIGN_DNS_LOG=/' .env > .env.tmp) && cat .env.tmp > .env && rm -f .env.tmp
-  fi
-  echo "Replaced RUST_LOG in .env with SOVEREIGN_DNS_LOG, so your shell's RUST_LOG cannot change the stack's logging."
-fi
-
-# Older installs wrote NVPN_REF, NVPN_REPO or NVPN_COMMIT here. Nothing reads
-# them any more: the source and commit are literals in docker-compose.yml, so
-# .env cannot move what gets built. Drop them rather than leave settings that
-# look like they do something.
-if grep -Eq '^(NVPN_REF|NVPN_REPO|NVPN_COMMIT)=' .env; then
-  (umask 077; grep -Ev '^(NVPN_REF|NVPN_REPO|NVPN_COMMIT)=' .env > .env.tmp || true) && cat .env.tmp > .env && rm -f .env.tmp
-  echo "Removed old NostrVPN source settings from .env; the source and commit are pinned by the stack."
 fi
 
 # .env holds the Pi-hole password. Installs before this line wrote it with the
@@ -291,8 +286,8 @@ chmod 600 .env
 HUB_PORT=$(grep '^HUB_PORT=' .env | cut -d= -f2 || true)
 HUB_PORT=${HUB_PORT:-8080}
 
-if [[ "${SOVEREIGN_DNS_EXTRACT_ONLY:-0}" == "1" ]]; then
-  echo "Extract-only mode: files written to ./sovereign-dns, nothing started."
+if [[ "${FIPS_DNS_EXTRACT_ONLY:-0}" == "1" ]]; then
+  echo "Extract-only mode: files written to ./fips-dns, nothing started."
   exit 0
 fi
 
@@ -302,14 +297,14 @@ fi
 source scripts/lib/low-memory.sh
 lm_low_memory_check || true
 
-# The dashboard opens at localhost, on this computer only. A box with no
+# The dashboard opens at localhost, on this computer only. A server with no
 # screen (a Raspberry Pi set up over SSH) has nobody at that computer, so offer
 # to open it to the home network instead, behind a password
 # (scripts/hub-lan.sh, hub/auth.go). Asked once: the answer lands in .env as
-# HUB_BIND, and runs after that keep it. SOVEREIGN_DNS_HUB_LAN=1 or 0 answers
+# HUB_BIND, and runs after that keep it. FIPS_DNS_HUB_LAN=1 or 0 answers
 # without asking, on any computer.
 if ! grep -q '^HUB_BIND=' .env; then
-  hub_lan=${SOVEREIGN_DNS_HUB_LAN:-}
+  hub_lan=${FIPS_DNS_HUB_LAN:-}
   no_desktop=0
   case "$(uname -s)" in
     Linux) [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]] && no_desktop=1 ;;
@@ -330,22 +325,22 @@ if ! grep -q '^HUB_BIND=' .env; then
 fi
 
 # Fast path: download ready-made images instead of building every service
-# here (nvpn alone takes about 35 minutes on a Raspberry Pi 4, the docs site
-# another 10 or more). docker-compose.prebuilt.yml pins each one it has by
+# here (the FIPS daemon alone takes a long time to compile on a Raspberry Pi,
+# the docs site another 10 minutes or more). docker-compose.prebuilt.yml pins each one it has by
 # digest (an image left out builds from source), so
 # Docker checks every byte it downloads against the pin. No such file, an
 # image with no build for this device, a compose too old for the override, or
 # a failed download all fall back to the source build, and so does
-# SOVEREIGN_DNS_BUILD_FROM_SOURCE=1.
+# FIPS_DNS_BUILD_FROM_SOURCE=1.
 # COMPOSE_FILE in .env makes every later plain `docker compose` command in this
 # folder, including the ones the docs and the dashboard tell people to run,
 # load the same files. Without it, `docker compose up -d` would quietly rebuild
 # everything from source. Removed first, so a source install never keeps an old one.
 (umask 077; grep -v '^COMPOSE_FILE=' .env > .env.tmp || true) && cat .env.tmp > .env && rm -f .env.tmp
 prebuilt=0
-if [[ "${SOVEREIGN_DNS_BUILD_FROM_SOURCE:-0}" == "1" ]]; then
+if [[ "${FIPS_DNS_BUILD_FROM_SOURCE:-0}" == "1" ]]; then
   echo
-  echo "SOVEREIGN_DNS_BUILD_FROM_SOURCE=1: every service will be built from source."
+  echo "FIPS_DNS_BUILD_FROM_SOURCE=1: every service will be built from source."
 elif [[ -f docker-compose.prebuilt.yml ]]; then
   echo
   echo "Downloading the ready-made images (Docker checks each against its pinned fingerprint)..."
@@ -378,7 +373,7 @@ if [[ "$prebuilt" == "1" ]]; then
     (umask 077; grep -v '^COMPOSE_FILE=' .env > .env.tmp || true) && cat .env.tmp > .env && rm -f .env.tmp
     echo
     echo "The ready-made images did not start, so everything will be built from source instead."
-    echo "(To skip the ready-made images next time: SOVEREIGN_DNS_BUILD_FROM_SOURCE=1 bash install.sh)"
+    echo "(To skip the ready-made images next time: FIPS_DNS_BUILD_FROM_SOURCE=1 bash install.sh)"
     echo "$from_source_msg"
     docker compose up -d --build
   fi
@@ -400,22 +395,20 @@ if command -v curl >/dev/null 2>&1; then
   done
 fi
 
-# Device setup right here, so a box with no screen is ready without opening
-# anything (hub/termsetup.go). The same checks and steps as the dashboard's
-# setup, which stays the other way to do it. Only with a person at the
-# terminal: a scripted install (no terminal, or SOVEREIGN_DNS_SKIP_SETUP=1)
-# skips it, and on a box already set up (an update) it says so and asks
-# nothing. It never fails the install.
-if [[ "$hub_up" == "1" && -t 0 && -t 1 && "${SOVEREIGN_DNS_SKIP_SETUP:-0}" != "1" ]]; then
-  setup_url=$(bash scripts/hub-lan.sh setup-url 2>/dev/null || true)
-  docker compose exec -e SETUP_URL="$setup_url" hub /hub setup --if-new || true
+# Device setup right here, so a server with no screen is ready without
+# opening anything (`hub setup`): it shows this node's ID and address and
+# adds devices to the allow list. The dashboard does the same. Only with a
+# person at the terminal: a scripted install (no terminal, or
+# FIPS_DNS_SKIP_SETUP=1) skips it, and a server that already allows devices
+# (an update) asks nothing. It never fails the install.
+if [[ "$hub_up" == "1" && -t 0 && -t 1 && "${FIPS_DNS_SKIP_SETUP:-0}" != "1" ]]; then
+  docker compose exec hub /hub setup --if-new || true
 fi
 
-# Last, after any joining above (joining gives the box a new mesh address):
-# ask the box for a lookup the way a device does, and say plainly whether it
-# answers. A box once installed with no errors and answered nothing.
+# Last: ask Pi-hole for a lookup through the same path a device's answer
+# takes inside the stack, and say plainly whether it answers.
 echo
-echo "Checking that this box answers DNS..."
+echo "Checking that this server answers DNS..."
 dns_ok=0
 bash scripts/dns-check.sh && dns_ok=1
 
@@ -424,7 +417,7 @@ echo "=========================================="
 if [[ "$hub_up" == "1" && "$dns_ok" == "1" ]]; then
   echo "Done! Open your dashboard:"
 elif [[ "$dns_ok" != "1" ]]; then
-  echo "Installed, but this box is NOT answering DNS yet (see above). Your dashboard:"
+  echo "Installed, but this server is NOT answering DNS yet (see above). Your dashboard:"
 else
   echo "Started. The dashboard may need another minute — open:"
 fi
@@ -435,11 +428,11 @@ if grep -q '^HUB_BIND=0.0.0.0$' .env; then
   bash scripts/hub-lan.sh url
   echo
 fi
-echo "Everything lives there: what's running, this device's ID, the invite"
-echo "command for adding your phone or laptop, the VPN control panel, the"
+echo "Everything lives there: what's running, this server's FIPS ID and"
+echo "address, the devices allowed to use it (add your phone there), the"
 echo "Pi-hole ad-block dashboard, and a link to the guide."
 echo
-echo "If something shows as down, run:  bash sovereign-dns/scripts/healthcheck.sh"
+echo "If something shows as down, run:  bash fips-dns/scripts/healthcheck.sh"
 echo "=========================================="
 exit 0
 HEADER

@@ -4,19 +4,19 @@
 # from the mesh (hub/auth.go, hub/mesh.go).
 #
 # Sourced; defines functions and does nothing on its own. Run from the
-# sovereign-dns folder (it reads .env).
+# fips-dns folder (it reads .env).
 #
-#   hub_ask_password   sets hub_pw. SOVEREIGN_DNS_HUB_PASSWORD answers without
+#   hub_ask_password   sets hub_pw. FIPS_DNS_HUB_PASSWORD answers without
 #                      a terminal. Returns 1 when the user presses Ctrl-D
 #                      ("never mind"); exits on a password it cannot store.
 #   hub_env_password   prints the HUB_PASSWORD line already in .env, if any
 #   hub_env_is KEY VAL true when .env has KEY=VAL
 
 hub_ask_password() {
-  hub_pw=${SOVEREIGN_DNS_HUB_PASSWORD:-}
+  hub_pw=${FIPS_DNS_HUB_PASSWORD:-}
   if [[ -z "$hub_pw" ]]; then
     if [[ ! -t 0 ]]; then
-      printf '%s\n' "No terminal to ask for a password. Set SOVEREIGN_DNS_HUB_PASSWORD and run again." >&2
+      printf '%s\n' "No terminal to ask for a password. Set FIPS_DNS_HUB_PASSWORD and run again." >&2
       exit 1
     fi
     local pw2

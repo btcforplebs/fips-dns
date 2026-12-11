@@ -1,7 +1,7 @@
 package main
 
 // Oblivious DoH client (RFC 9230): witness 2. The query is HPKE-sealed to the
-// target's public key and POSTed to a relay, so the relay sees the box's IP but
+// target's public key and POSTed to a relay, so the relay sees the server's IP but
 // not the name, and the target sees the name but only the relay's IP.
 
 import (
@@ -40,7 +40,7 @@ type Target struct {
 	Operator string `json:"operator"`
 }
 
-// Measured working on 2026-10-11 (PLANS/SOVEREIGN_DNS_PHASE_5_DESIGN.md 2).
+// Measured working on 2026-10-11.
 var defaultRelays = []Relay{
 	{URL: "https://odoh-relay.edgecompute.app/", Operator: "crypto.sx"},
 	{URL: "https://odoh-relay.numa.rs/relay", Operator: "numa"},
@@ -80,7 +80,7 @@ type ODoH struct {
 	configs map[string]*odohConfig
 }
 
-// newHTTPClient resolves relay and target hostnames through the box's own
+// newHTTPClient resolves relay and target hostnames through the server's own
 // Unbound (witness 1), so witness 2 does not depend on the host's resolver.
 func newHTTPClient(w1 string, timeout time.Duration) *http.Client {
 	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {

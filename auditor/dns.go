@@ -134,7 +134,7 @@ func parseAnswer(m []byte, qtype uint16) (Answer, bool, error) {
 	return a, tc, nil
 }
 
-// Resolver asks a plain DNS server (the box's own Unbound: witness 1).
+// Resolver asks a plain DNS server (the server's own Unbound: witness 1).
 type Resolver struct {
 	Addr    string // host:port
 	Timeout time.Duration

@@ -1,0 +1,26 @@
+# The fips-dns node: stock FIPS, see packaging/common/fips.yaml upstream for
+# every setting. The key is made on first start (fips.key / fips.pub next to
+# this file, both gitignored) and kept, so devices keep trusting the same node.
+node:
+  identity:
+    persistent: true
+tun:
+  enabled: true
+  name: fips0          # fips.nft polices this name; keep them equal
+  mtu: 1280
+dns:
+  enabled: true        # .fips names, asked by Pi-hole at [::1]:5354
+  port: 5354
+transports:
+  udp:
+    bind_addr: "0.0.0.0:2121"   # published on the host as FIPS_UDP_PORT (21210)
+# Devices link to this node; it dials nobody. To also join a public FIPS node
+# (so devices can reach this one through the mesh), add it here, for example:
+# peers:
+#   - npub: "npub1..."
+#     alias: "public-node"
+#     addresses:
+#       - transport: udp
+#         addr: "node.example.org:2121"
+#     connect_policy: auto_connect
+peers: []

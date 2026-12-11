@@ -39,7 +39,7 @@ DR_GET_DOCKER_SHA256="fefa50ccd50efb42f438b506fc3a88574118f314aaf2a7cd5b6e1ffb1b
 # containing this, so a bare "29.4" would float to whatever 29.4.x is newest.
 DR_LINUX_ENGINE_VERSION="29.4.3"
 
-DR_AGENT_LABEL="com.sovereign-dns.docker-autostart"
+DR_AGENT_LABEL="com.fips-dns.docker-autostart"
 
 dr_log() { printf '%s\n' "$*" >&2; }
 
@@ -347,7 +347,7 @@ dr_enable_autostart() {
       [[ "$engine" == desktop ]] && { dr_desktop_autostart_setting || return 1; }
       dr_write_launch_agent "$engine" || return 1
       if [[ "$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null)" == "" ]]; then
-        dr_log "Note: Docker on a Mac starts when someone logs in. For a box that should come back after a"
+        dr_log "Note: Docker on a Mac starts when someone logs in. For a server that should come back after a"
         dr_log "power cut with nobody there, turn on automatic login: System Settings > Users & Groups."
       fi ;;
     linux)
@@ -396,7 +396,7 @@ docker_ready() {
     return 1
   fi
 
-  # Not fatal: the box works now; only the after-reboot promise is at risk.
+  # Not fatal: the server works now; only the after-reboot promise is at risk.
   if ! dr_enable_autostart; then
     dr_log "WARNING: Docker will NOT start by itself after a reboot on this machine. Start it by hand after restarts."
   fi

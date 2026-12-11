@@ -1,39 +1,51 @@
 # Glossary
 
-**DNS (Domain Name System)** — the phonebook of the internet; translates a
+**DNS (Domain Name System)**: the phonebook of the internet; translates a
 name like `example.com` into the numeric address a computer needs to
 connect to it.
 
-**Recursive resolver** — a DNS server that finds the answer itself by
+**DNS server**: in these docs, the computer you run FIPS DNS on. It answers
+lookups for the devices you allow.
+
+**Recursive resolver**: a DNS server that finds the answer itself by
 asking the internet's root servers, rather than forwarding the question to
 someone else's server. Unbound is one.
 
-**DNSSEC** — a cryptographic signature system for DNS answers, so a
+**DNSSEC**: a cryptographic signature system for DNS answers, so a
 resolver can verify an answer hasn't been tampered with in transit.
 
-**Upstream** — the server a DNS component forwards unresolved queries to.
+**Upstream**: the server a DNS component forwards unresolved queries to.
 Pi-hole's upstream in this stack is Unbound, and only Unbound.
 
-**Mesh** — the private network of devices connected via NostrVPN's
-WireGuard tunnels.
+**FIPS**: the encrypted mesh network your devices use to reach the server.
+Each device (a "node") runs a FIPS app and is known by its own key.
 
-**Roster** — the signed list of devices and settings for a NostrVPN
-network. The DNS override setting rides on this roster so it propagates to
-every device automatically.
+**npub**: a public identifier (a Nostr-style public key in readable form,
+starting `npub1`). In FIPS it names a node. It's safe to share; the private
+half never leaves the device.
 
-**npub** — a public identifier (Nostr public key, human-readable form)
-that safely names a device or identity without exposing anything private.
+**Mesh address**: a node's IPv6 address on the FIPS mesh, starting `fd`.
+It's worked out from the node's npub (`fd` followed by the first 15 bytes of
+the SHA-256 of its public key), so it never changes while the key stays.
 
-**Override (DNS override)** — the network-wide setting that tells every
-mesh device to route DNS through a chosen node instead of its normal local
-DNS.
+**Peer**: another node a FIPS app links to directly. Each device adds the
+DNS server as a peer: its npub plus its address and UDP port (21210).
 
-**Fail closed** — the stack's behavior when the DNS node is unreachable:
-lookups fail outright instead of silently falling back to a less private
-DNS server. The opposite, "fail open," would leak queries without warning.
+**DNS override**: the setting in a device's FIPS app that sends all of that
+device's lookups to a chosen mesh address, here the server's.
 
-**Self-exclusion** — the DNS node's own exemption from the override it's
-serving, so it doesn't try to forward its own queries to itself.
+**Allow list**: the server's list of device npubs that may ask it for DNS
+(`cfg/allow.list`). Not to be confused with Pi-hole's allow list, which is a
+list of domains to let through.
 
-**Gate** — a milestone that must pass before the next phase of work starts.
-See the [Layer 4 wizard](layer-4-wizard.md) page for the current gate.
+**Default-deny**: the firewall rule set that drops all traffic on the mesh
+interface unless something allows it. Here only DNS from allowed devices is
+allowed.
+
+**Network namespace**: a container's private view of the network (its
+interfaces, addresses and firewall). In this stack one holder container owns
+it and the FIPS daemon, Pi-hole and Unbound all share it.
+
+**Fail closed**: what happens when the server can't be reached: lookups
+fail outright instead of silently falling back to a less private DNS server.
+The opposite, "fail open," would leak queries without warning.

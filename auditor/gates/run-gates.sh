@@ -19,8 +19,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 AUD="$(cd "$HERE/.." && pwd)"
 TARGET="${TARGET:-en.wikipedia.org}"   # unsigned (no AD), one stable owner (AS14907)
 PORT="${PORT:-5399}"
-NAME=tom-p5-unbound
-IMAGE=tom-p5-unbound:gate
+NAME=fips-dns-auditor-unbound
+IMAGE=fips-dns-auditor-unbound:gate
 WORK="$(mktemp -d)"
 trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
 

@@ -1,8 +1,7 @@
-// Command auditor is sovereign-dns Phase 5 step 5.1: a background check that
-// the box's own Unbound (witness 1) is not being fed poisoned answers, by
+// Command auditor is fips-dns's poisoning check: a background check that
+// the server's own Unbound (witness 1) is not being fed poisoned answers, by
 // re-checking a sample of looked-up names against a public resolver reached
-// over Oblivious DoH (witness 2). Design: PLANS/SOVEREIGN_DNS_PHASE_5_DESIGN.md
-// in the Buzz workspace; see auditor/README.md.
+// over Oblivious DoH (witness 2). See auditor/README.md.
 package main
 
 import (
@@ -34,7 +33,7 @@ func loadDecoys(text string) []string {
 }
 
 func main() {
-	w1 := flag.String("w1", "127.0.0.1:53", "the box's own Unbound (witness 1), host:port")
+	w1 := flag.String("w1", "127.0.0.1:5335", "the server's own Unbound (witness 1), host:port")
 	state := flag.String("state", "./auditor-state", "directory for status.json, checks.jsonl and the seen-set")
 	source := flag.String("source", "", "query log to follow (dnsmasq/FTL lines or bare names); '-' reads stdin")
 	once := flag.Bool("once", false, "read the source to EOF, check everything queued, write status, exit (gates)")
@@ -67,10 +66,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	box := Resolver{Addr: *w1, Timeout: 5 * time.Second}
-	asn := &cymru{R: box, TTL: time.Hour}
+	own := Resolver{Addr: *w1, Timeout: 5 * time.Second}
+	asn := &cymru{R: own, TTL: time.Hour}
 	odoh := &ODoH{Relays: defaultRelays, Targets: defaultTargets, HTTP: newHTTPClient(*w1, 15*time.Second)}
-	a := &Auditor{W1: box, W2: odoh, ASN: asn.Lookup, Decoys: decoys, Rate: *rate, NDecoy: *ndecoy, MaxQ: 500, Seen: seen}
+	a := &Auditor{W1: own, W2: odoh, ASN: asn.Lookup, Decoys: decoys, Rate: *rate, NDecoy: *ndecoy, MaxQ: 500, Seen: seen}
 	a.Out = &Recorder{Dir: *state, Hash: seen.hash, MaxFlag: 100, Queue: a.QueueLen}
 	a.Out.Flush()
 

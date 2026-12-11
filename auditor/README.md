@@ -1,13 +1,12 @@
-# auditor: Phase 5 step 5.1 (background resolver auditor)
+# auditor: background resolver auditor
 
-The auditor checks in the background that the box's own Unbound (witness 1) is
-not being given poisoned answers. It re-checks a sample of the names the box
+The auditor checks in the background that the server's own Unbound (witness 1) is
+not being given poisoned answers. It re-checks a sample of the names the server
 looked up against a public resolver reached over **Oblivious DoH** (RFC 9230,
 witness 2), and it flags any disagreement. It never sits in the lookup path:
 clients keep getting Unbound's answer exactly as today.
 
-Design: `PLANS/SOVEREIGN_DNS_PHASE_5_DESIGN.md` in the Buzz workspace
-(sections 6.1, 6.3 and 9; the decisions in section 10 were taken 2026-10-11).
+It is not part of the running stack yet: build and run it by hand (below).
 
 ## What it does
 
@@ -26,7 +25,7 @@ Design: `PLANS/SOVEREIGN_DNS_PHASE_5_DESIGN.md` in the Buzz workspace
    Witness 2 uses a random relay/target pair whose **operators differ**: the
    Fastly relay and `odoh.crypto.sx` are both run by Frank Denis, so that pair
    is never used. If the first relay fails, it retries once through the other.
-3. **Compare** (design 6.3):
+3. **Compare**:
    - an rcode mismatch is a disagreement, e.g. an injected NXDOMAIN
    - a shared address is agreement
    - otherwise the origin-ASN sets are compared; a common ASN is agreement
@@ -51,7 +50,7 @@ Design: `PLANS/SOVEREIGN_DNS_PHASE_5_DESIGN.md` in the Buzz workspace
   "last_flag": null,
   "flags": [ { "time": "...", "name": "...", "decoy": false, "qtype": "A",
                "verdict": {"result": "disagree", "reason": "..."},
-               "box": {...}, "public": {...}, "route": {"relay": "...", "target": "..."} } ]
+               "server": {...}, "public": {...}, "route": {"relay": "...", "target": "..."} } ]
 }
 ```
 
@@ -64,7 +63,7 @@ Design: `PLANS/SOVEREIGN_DNS_PHASE_5_DESIGN.md` in the Buzz workspace
 
 ```sh
 go build -o auditor .            # Go >= 1.26 (crypto/hpke)
-./auditor -w1 127.0.0.1:53 -state /var/lib/sdns-auditor -source /var/log/pihole/pihole.log
+./auditor -w1 127.0.0.1:5335 -state /var/lib/fips-dns-auditor -source /var/log/pihole/pihole.log
 ```
 
 The relay and target hostnames, and the Team Cymru ASN lookups, are resolved
@@ -75,7 +74,7 @@ through `-w1`, so the auditor does not depend on the host's resolver.
 ```sh
 go test ./...          # offline: ODoH seal/open round trip + tamper, relay fallback,
                        # comparator table, sampling, decoys, flag file
-./gates/run-gates.sh   # live: starts its OWN Unbound (container tom-p5-unbound,
+./gates/run-gates.sh   # live: starts its OWN Unbound (container fips-dns-auditor-unbound,
                        # 127.0.0.1:5399) and never touches the stack
 ```
 
@@ -102,6 +101,6 @@ instead of passing as "no flags". Mutants were checked on 2026-10-11:
   adds a TLS tie-breaker, which is not built.
 - **Cymru learns an address** whenever the two witnesses returned different
   ones. A local IP-to-ASN table would remove that.
-- **Witness 2's answers are not DNSSEC-validated by the box** (step 5.2).
+- **Witness 2's answers are not DNSSEC-validated by the server** (step 5.2).
 - **The decoy list is a small built-in sample.** Pin a larger popular-names
   list later.
