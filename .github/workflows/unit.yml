@@ -1,0 +1,55 @@
+# The offline tests: the hub and the auditor (Go), and the scripts' own
+# tests, which replace docker, curl and nc with stand-ins and touch nothing
+# outside a temp dir. Every pull request.
+name: unit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dir: [hub, auditor]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: ${{ matrix.dir }}/go.mod
+          cache: false
+      - name: gofmt, vet, test
+        working-directory: ${{ matrix.dir }}
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          go test -race ./...
+
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: expect
+        run: sudo apt-get update -q && sudo apt-get install -y -q expect
+      - name: Dashboard on the home network, whole-house DNS refusal
+        run: bash scripts/test-hub-lan.sh
+      - name: Leftovers from an earlier install
+        run: bash scripts/test-install-leftover.sh
+      - name: Docker readiness helpers
+        run: bash scripts/lib/test-libs.sh
+      - name: Low-memory swap offer
+        run: bash scripts/test-low-memory.sh
+      - name: Shell syntax
+        run: for f in scripts/*.sh scripts/lib/*.sh fips/netns.sh unbound/*.sh; do bash -n "$f" || exit 1; done

@@ -12,38 +12,38 @@
 # build context (compose's build.context), built with the Dockerfile's own ARG
 # defaults, which check-pins.sh holds equal to compose's. So every tracked file
 # under the folder (its path, content and mode, since COPY keeps the mode),
-# plus the nvpn commit for nvpn, is the whole build input. Change any of them
+# plus the FIPS commit for fips, is the whole build input. Change any of them
 # and the tag changes, and the pinned image no longer matches the tree.
 #
-#   prebuilt_images           nvpn unbound hub docs
+#   prebuilt_images           fips unbound hub docs
 #   prebuilt_services <img>   the compose services that run it
-#   prebuilt_repo <img>       ghcr.io/btcforplebs/sovereign-dns-<img>
+#   prebuilt_repo <img>       ghcr.io/btcforplebs/fips-dns-<img>
 #   prebuilt_tag <img> [commit]
-#                             nvpn: nvpn-<NVPN_COMMIT, 12>-ctx-<hash of nvpn/, 12>
+#                             fips: fips-<FIPS_COMMIT, 12>-ctx-<hash of fips/, 12>
 #                             others: <img>-ctx-<hash of <img>/, 12>
 #                             With a commit, the tag that commit's tree names:
 #                             repin-prebuilt.sh holds an image's attested source
 #                             commit to the tag it pins.
 
-prebuilt_images() { echo nvpn unbound hub docs; }
+prebuilt_images() { echo fips unbound hub docs; }
 
 prebuilt_services() {
   case "$1" in
-    nvpn) echo nvpn web ;;
+    fips) echo netns fips ;;
     unbound) echo unbound ;;
-    hub) echo hub hub-mesh dns-lan ;;
+    hub) echo hub dns-lan ;;
     docs) echo docs ;;
     *) echo "no prebuilt image named '$1'" >&2; return 1 ;;
   esac
 }
 
-prebuilt_repo() { prebuilt_services "$1" >/dev/null && echo "ghcr.io/btcforplebs/sovereign-dns-$1"; }
+prebuilt_repo() { prebuilt_services "$1" >/dev/null && echo "ghcr.io/btcforplebs/fips-dns-$1"; }
 
-nvpn_image_commit() {
+fips_image_commit() {
   local c
-  c=$(if [[ -n "${1:-}" ]]; then git show "$1:nvpn/Dockerfile"; else cat nvpn/Dockerfile; fi \
-        | grep -Ei '^[[:space:]]*arg[[:space:]]+NVPN_COMMIT=' | cut -d= -f2- | sed -E 's/[[:space:]]+$//')
-  [[ "$c" =~ ^[0-9a-f]{40}$ ]] || { echo "nvpn/Dockerfile has no single 40-char NVPN_COMMIT default" >&2; return 1; }
+  c=$(if [[ -n "${1:-}" ]]; then git show "$1:fips/Dockerfile"; else cat fips/Dockerfile; fi \
+        | grep -Ei '^[[:space:]]*arg[[:space:]]+FIPS_COMMIT=' | cut -d= -f2- | sed -E 's/[[:space:]]+$//')
+  [[ "$c" =~ ^[0-9a-f]{40}$ ]] || { echo "fips/Dockerfile has no single 40-char FIPS_COMMIT default" >&2; return 1; }
   echo "$c"
 }
 
@@ -73,9 +73,9 @@ prebuilt_tag() {
   local c x
   prebuilt_services "$1" >/dev/null || return 1
   x=$(prebuilt_context "$1" "${2:-}") || return 1
-  if [[ "$1" == nvpn ]]; then
-    c=$(nvpn_image_commit "${2:-}") || return 1
-    echo "nvpn-${c:0:12}-ctx-${x:0:12}"
+  if [[ "$1" == fips ]]; then
+    c=$(fips_image_commit "${2:-}") || return 1
+    echo "fips-${c:0:12}-ctx-${x:0:12}"
   else
     echo "$1-ctx-${x:0:12}"
   fi

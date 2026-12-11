@@ -1,3 +1,3 @@
-module sovereign-dns/hub
+module fips-dns/hub
 
 go 1.26

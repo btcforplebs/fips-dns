@@ -4,11 +4,11 @@ package main
 //
 // By default compose publishes the hub on the host's loopback only, and the
 // hub has no login: the only people who can reach it are already sitting at
-// the box. A headless box (a Raspberry Pi with no screen) has nobody sitting
+// this computer. A server with no screen (a Raspberry Pi) has nobody sitting
 // at it, so `scripts/hub-lan.sh on` (or the installer, which offers it when it
-// finds no desktop) publishes the hub on the box's other addresses too and sets
-// HUB_PASSWORD. The hub can add devices to the network, so from then on every
-// page asks for that password first.
+// finds no desktop) publishes the hub on the server's other addresses too and
+// sets HUB_PASSWORD. The hub decides which devices may use DNS, so from then
+// on every page asks for that password first.
 //
 // Three rules, each enforced here rather than trusted to the compose file:
 //   - HUB_BIND names where compose publishes the hub. Anything but loopback
@@ -16,16 +16,16 @@ package main
 //     page on the network is never the result of a half-done setup.
 //   - With a password set, every route needs a signed-in session, from
 //     loopback too. The session cookie is the boundary that the loopback-Host
-//     check stands for in the default setup (dns.go), so a DNS-rebinding page,
+//     check stands for in the default setup (main.go), so a DNS-rebinding page,
 //     which arrives under its own name and so without the cookie, gets the
 //     login page and nothing else.
 //   - Only private addresses are served (home networks, loopback, Docker's own
-//     bridge). A box with a public address answers the internet with 403,
+//     bridge). A server with a public address answers the internet with 403,
 //     login or not. That needs Docker to hand over the client's own address,
 //     which Linux's published ports do. Docker Desktop (macOS, Windows) shows
 //     every client as its VM's private gateway, so there the password is the
 //     only guard; scripts/hub-lan.sh says so when it turns this on. Tailscale-style 100.64.0.0/10 addresses are refused too:
-//     "the home network" is what was asked for, not every network the box
+//     "the home network" is what was asked for, not every network the server
 //     happens to be on.
 //
 // The password travels as plain HTTP on the home network; there is no TLS.
@@ -49,15 +49,11 @@ import (
 )
 
 const (
-	sessionCookie = "sdns_hub_session"
+	sessionCookie = "fips_dns_hub_session"
 	sessionTTL    = 30 * 24 * time.Hour
 	// Wrong passwords from one address before it has to wait, and how long.
 	maxFailures = 5
-	// Wrong passwords through the mesh gate, all devices together, before
-	// the mesh has to wait. Above maxFailures so one phone's typos never
-	// lock out the others.
-	maxMeshFailures = 20
-	lockout         = 5 * time.Minute
+	lockout     = 5 * time.Minute
 	// Addresses remembered for lockout at once. Every wrong password from a
 	// new address adds one. When full, expired entries go first, then ones
 	// still short of a lockout, and only then the oldest lockout, so a flood
@@ -74,11 +70,6 @@ type auth struct {
 	mu       sync.Mutex
 	sessions map[string]time.Time  // session id -> expiry
 	failures map[string]*failCount // remote IP -> recent wrong passwords
-	// Every wrong password that came through the mesh gate, whatever device
-	// it named (mesh.go). The device name is only as honest as whatever
-	// shares the gate's address, so this cap holds when the per-device one
-	// is dodged by naming a new device each time.
-	meshFailures failCount
 }
 
 type failCount struct {
@@ -202,25 +193,6 @@ func (a *auth) lockedOut(ip string) bool {
 	return f != nil && f.n >= maxFailures && time.Now().Before(f.until)
 }
 
-// meshLockedOut is true while the mesh as a whole has used up its wrong
-// guesses (maxMeshFailures).
-func (a *auth) meshLockedOut() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.meshFailures.n >= maxMeshFailures && time.Now().Before(a.meshFailures.until)
-}
-
-func (a *auth) recordMeshFailure() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	now := time.Now()
-	if now.After(a.meshFailures.until) {
-		a.meshFailures = failCount{}
-	}
-	a.meshFailures.n++
-	a.meshFailures.until = now.Add(lockout)
-}
-
 func (a *auth) recordFailure(ip string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -303,23 +275,15 @@ func (a *auth) serveLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		view.Next = safeNext(r.PostForm.Get("next"))
 		ip := clientIP(r)
-		viaMesh := fromMeshGate(r)
-		if a.lockedOut(ip) || (viaMesh && a.meshLockedOut()) {
+		if a.lockedOut(ip) {
 			view.Error = "Too many wrong passwords. Wait five minutes and try again."
 			renderLogin(w, view, http.StatusTooManyRequests)
 			return
 		}
 		if !a.checkPassword(r.PostForm.Get("password")) {
 			a.recordFailure(ip)
-			if viaMesh {
-				a.recordMeshFailure()
-			}
 			time.Sleep(failureDelay)
-			if viaMesh {
-				log.Printf("hub: wrong hub password from %s (as named by the mesh gate)", ip)
-			} else {
-				log.Printf("hub: wrong hub password from %s", ip)
-			}
+			log.Printf("hub: wrong hub password from %s", ip)
 			view.Error = "That password is not right."
 			renderLogin(w, view, http.StatusUnauthorized)
 			return
@@ -376,20 +340,20 @@ var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in · Sovereign DNS</title>
+<title>Sign in · FIPS DNS</title>
 <style>
   body { font: 17px/1.5 system-ui, sans-serif; background: #0f1115; color: #e8e8ea; display: grid; place-items: center; min-height: 100vh; margin: 0; }
   form { background: #181b22; padding: 28px; border-radius: 12px; width: min(360px, 90vw); }
   h1 { font-size: 22px; margin: 0 0 6px; }
   p { color: #a0a4ad; margin: 0 0 18px; font-size: 15px; }
-  input[type=password] { width: 100%; box-sizing: border-box; padding: 10px; font-size: 17px; border-radius: 8px; border: 1px solid #333; background: #0f1115; color: inherit; }
+  input[type=password] { width: 100%; padding: 10px 0; text-indent: 10px; font-size: 17px; border-radius: 8px; border: 1px solid #333; background: #0f1115; color: inherit; }
   button { margin-top: 14px; width: 100%; padding: 10px; font-size: 17px; border: 0; border-radius: 8px; background: #3b82f6; color: white; }
   .err { color: #f87171; }
 </style>
 </head>
 <body>
 <form method="post" action="/login">
-  <h1>Sovereign DNS</h1>
+  <h1>FIPS DNS</h1>
   <p>Enter the dashboard password you picked when you turned on home-network access.</p>
   {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
   <input type="hidden" name="next" value="{{.Next}}">
@@ -401,8 +365,8 @@ var loginTmpl = template.Must(template.New("login").Parse(`<!doctype html>
 `))
 
 // docsProxy serves the read-only docs site under /docs/, so a reader on
-// another computer can open them: the docs container, like the control panel,
-// is published on the box's loopback only. GET and HEAD only, and nothing
+// another computer can open them: the docs container is published on this
+// computer's loopback only. GET and HEAD only, and nothing
 // from the reader's request but the path travels on (no cookie, no session).
 func docsProxy(docsAddr string) http.Handler {
 	target := &url.URL{Scheme: "http", Host: docsAddr}

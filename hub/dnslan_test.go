@@ -330,7 +330,7 @@ func TestForwarderIgnoresOutsiders(t *testing.T) {
 
 // The forwarder the service runs has both caps, and serves private senders only.
 func TestNewDNSForwarderIsCapped(t *testing.T) {
-	f := newDNSForwarder("172.28.53.10:53")
+	f := newDNSForwarder(piholeDNSDefault)
 	if cap(f.udpSlots) != dnsLANMaxUDP || cap(f.tcpSlots) != dnsLANMaxTCP {
 		t.Errorf("caps: udp %d tcp %d, want %d and %d", cap(f.udpSlots), cap(f.tcpSlots), dnsLANMaxUDP, dnsLANMaxTCP)
 	}

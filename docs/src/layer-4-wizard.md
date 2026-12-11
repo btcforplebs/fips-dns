@@ -1,47 +1,73 @@
-# Layer 4: Setup Wizard (Partially Delivered)
+# Layer 4: The dashboard and allow list
 
-**Status: the day-to-day management half now ships in the stack.** The
-`web` service runs NostrVPN's own browser control panel (`nvpn-web` +
-its Svelte UI, the same one the upstream Umbrel package uses) at
-`http://localhost:8082` on the machine running the containers: add/remove
-devices and admins, rename networks. Adding a new device happens on the
-hub (`http://localhost:8080`, *Add a device*): paste the device's
-`nvpn://join-request/…` link, check the device ID, press Add. The hub hands
-the link to this panel's `/api/import_join_request`. The panel reads the
-same config volume as the `nvpn` daemon, so there is nothing extra to set up. It has no
-authentication of its own — the compose file publishes it **only to the
-host's loopback**, and it must never be exposed beyond that.
+The hub is the friendly front of the stack. It's one small program with three
+faces: the dashboard in your browser, the setup in your terminal, and the
+`allow` commands. All three edit the same allow list.
 
-What remains of the original wizard idea is the *first-run onboarding*
-described below — guided `.env` creation, blocklist selection, and
-graceful port-53 conflict detection.
+## The dashboard
 
-## Goal
+Open **http://localhost:8080** in a browser on the server. It shows:
 
-A non-technical user runs one reviewable command, then does everything else
-through a localhost UI — no manual `nvpn set` commands, no editing `.env`
-by hand.
+- **Status:** whether DNS answers through Pi-hole (it asks for `pi.hole` and
+  for a random name, through `10.232.53.10:53`).
+- **This server:** its ID (`npub1…`), its mesh address (`fd…`) and a QR code
+  of the ID for the phone's FIPS app to scan.
+- **How devices link:** the address and UDP port to give each device's app,
+  such as `192.168.1.20:21210`. The address is the one the installer
+  detected; if it's blank or wrong, use this computer's address on your home
+  network.
+- **Devices:** everyone on the allow list, with names and mesh addresses.
+  Add one by pasting its ID and a name, then confirming. Remove one, also
+  with a confirm.
+- **Links:** Pi-hole's admin page (`http://localhost:8053/admin`) and these
+  docs.
 
-## Planned flow
+By default the dashboard opens only on the server itself, with no password.
+`bash scripts/hub-lan.sh on` opens it to your home network behind a password
+of at least 8 characters (`HUB_BIND` and `HUB_PASSWORD` in `.env`); the hub
+refuses to start on the network without one. On Linux it also turns away
+requests from outside your home network. Forms are protected against
+cross-site requests.
 
-- Onboarding stays **`git clone && docker compose up -d`** — not
-  curl-pipe-to-bash. A sovereignty tool can't start by asking users to
-  blindly execute a remote script; clone+compose is already reviewable and
-  is the same flow used for Layers 1–3.
-- Wizard runs at `localhost:<port>` after `up -d`, and walks the user
-  through: mesh device naming/auth, picking the DNS node, blocklist
-  selection, and the override toggle.
-- Handles the port-53/systemd-resolved conflict gracefully in-UI — detects
-  and explains it rather than just failing. This is the single gotcha most
-  likely to trip up a non-technical host; see [Gotchas](gotchas.md).
-- Plain-language copy at each step (what this step does, why it's safe,
-  what "fail closed" means) is drafted alongside the wizard itself, sourced
-  from this docs site so nothing drifts between the two.
+## The terminal setup
 
-## Gate before starting
+The installer runs `/hub setup` at the end when it has a terminal. It
+prints this server's ID, mesh address and "devices link to
+`<address>:21210` over UDP", then asks for each device:
 
-1. `scripts/e2e-network-dns-docker.sh` passing (from the `nostr-vpn` repo).
-2. DNS override verified live on a real second physical device.
+```text
+Paste a device's npub (Enter to finish):
+```
 
-Both are currently open — see the main [README](README.md) and the
-workspace `PLANS/SOVEREIGN_DNS.md` for live status.
+It asks for a name, shows what it will add, and adds it when you type `y`.
+Press Enter on an empty line to finish. Run it again any time from the
+`fips-dns` folder:
+
+```bash
+docker compose exec hub /hub setup
+```
+
+`FIPS_DNS_SKIP_SETUP=1` makes the installer skip it.
+
+## The allow list
+
+`cfg/allow.list` holds one device per line, `npub1… name`; `#` comments and
+blank lines are ignored. Every change through the hub rewrites
+`cfg/fips/fips.d/dns-allow.nft`, which the firewall picks up within about two
+seconds (see [Layer 3](layer-3-fips.md)). From a terminal, in the `fips-dns`
+folder:
+
+```bash
+bash scripts/allow.sh add npub1... "My phone"   # add (name optional)
+bash scripts/allow.sh list                      # npub, mesh address, name
+bash scripts/allow.sh remove npub1...           # remove
+```
+
+A mistyped ID is refused with a clear message. Removing a device takes away
+its DNS within seconds; it doesn't touch the device itself.
+
+## Not here
+
+There's no switch to turn DNS on or off for your devices: each device's FIPS
+app owns its DNS setting. There's no join link to approve either: you add the
+server as a peer in the app, and the device's ID to the allow list.

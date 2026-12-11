@@ -1,17 +1,16 @@
 package main
 
-// DNS for the home network: lets a router hand this box out as the DNS server
-// for every device in the house, with no app on any of them.
+// DNS for the home network: lets a router hand this server out as the DNS
+// server for every device in the house, with no app on any of them.
 //
-// Pi-hole lives in nvpn's namespace and answers on the mesh tunnel, which
-// nothing on the home network can reach, and a port the host publishes cannot
-// land in a namespace another container owns. So this forwarder runs as its
-// own service (dns-lan in docker-compose.yml, off unless scripts/dns-lan.sh
-// turns it on), takes the queries on the box's home-network address, and hands
-// each one to Pi-hole at nvpn's dns-internal address (172.28.53.10). Pi-hole
-// listens there only because of FTLCONF_misc_dnsmasq_lines "interface=eth0" in
-// docker-compose.yml, next to the mesh tunnel's line (and loopback, which
-// dnsmasq adds itself). Pi-hole still decides everything: what is blocked,
+// Pi-hole lives in the netns container's network namespace and answers on the
+// mesh (fips0), which nothing on the home network can reach, and nothing
+// publishes port 53 from that namespace. So this forwarder runs as its own
+// service (dns-lan in docker-compose.yml, off unless scripts/dns-lan.sh turns
+// it on), takes the queries on the server's home-network address, and hands
+// each one to Pi-hole at its address on the internal bridge (10.232.53.10).
+// Pi-hole listens there only because of FTLCONF_misc_dnsmasq_lines
+// "interface=eth0" in docker-compose.yml, next to the mesh's line. Pi-hole still decides everything: what is blocked,
 // what Unbound is asked, what is logged.
 //
 // Two things a plain port forward would get wrong:
@@ -22,7 +21,7 @@ package main
 //     (RFC 7871), which Pi-hole reads as the client (dns.EDNS0ECS, on by
 //     default). Any ECS the device sent itself is removed first, so no device
 //     can pose as another.
-//   - The box would answer anyone who reaches it. Only private, loopback and
+//   - The server would answer anyone who reaches it. Only private, loopback and
 //     link-local senders are served. On Linux that holds even through a port
 //     forward on the router, because a forwarded packet keeps its internet
 //     source. On Docker Desktop (macOS, Windows) it does not: a published
@@ -455,7 +454,7 @@ func addrOf(a net.Addr) (netip.Addr, bool) {
 }
 
 func runDNSLAN() {
-	f := newDNSForwarder(env("DNS_LAN_UPSTREAM", "172.28.53.10:53"))
+	f := newDNSForwarder(env("DNS_LAN_UPSTREAM", piholeDNSDefault))
 	listen := env("DNS_LAN_LISTEN", dnsLANListen)
 	pc, err := net.ListenPacket("udp", listen)
 	if err != nil {

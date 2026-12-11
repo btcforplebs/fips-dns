@@ -1,61 +1,83 @@
 # Gotchas & Troubleshooting
 
+## A device was added but gets no answers
+
+Check each piece in order:
+
+1. **Is it on the allow list?** `bash scripts/allow.sh list` in the
+   `fips-dns` folder, or the dashboard's device list. The ID must be the
+   device's own `npub1…` from its FIPS app, not the server's.
+2. **Is it linked?** In the device's FIPS app the server should show as a
+   connected peer. If not, check the address and port (`21210`, UDP) and that
+   the device can reach that address from where it is.
+3. **Is the override pointed at the mesh address?** It must be the server's
+   `fd…` address, port 53, not its home-network address.
+4. **Does Pi-hole answer at all?** `bash scripts/dns-check.sh` asks it for a
+   name and an ad domain and says plainly whether it answers.
+
+## Away from home, nothing loads
+
+The device's app is trying to reach the server at an address it can't get
+to (often the home-network address, like `192.168.1.20`). Because DNS fails
+closed, it can't look anything up. Either turn the override off while you're
+out, or make the server reachable: run it on a VPS, or forward UDP 21210 on
+your router to it and give the app an address that works from outside. This
+path is built but not tested yet.
+
 ## Host port 53 conflicts
 
-On many Linux hosts, `systemd-resolved` squats on port 53 by default. This
-stack avoids the problem by binding Pi-hole only to the mesh tunnel
-interface (`utun100`), not the host's public interface — so there's
-normally nothing to fix. If you're running Pi-hole standalone outside this
-compose file and hit a bind error, either disable systemd-resolved's stub
-listener or bind explicitly to the mesh interface.
+On many Linux hosts, `systemd-resolved` holds port 53. This stack doesn't
+publish port 53 from the namespace at all: Pi-hole listens only on the mesh
+interface (`fips0`) and the internal bridge, so there's normally nothing to
+fix. The one exception is whole-house DNS (`dns-lan.sh on`), which publishes
+port 53 on your home-network address, so nothing else on the server may
+hold that port.
 
-## Pi-hole must follow the mesh address
+## Restarting the FIPS daemon
 
-A box's mesh address changes when it joins another box's network: a second
-box starts on a network of its own, and being added to the first box's
-network gives its tunnel a new address. Pi-hole used to run in
-`FTLCONF_dns_listeningMode=BIND`, which binds the addresses an interface has
-when Pi-hole starts and never looks again. Such a box installed with no
-errors, its admin page answered on the mesh (the web server listens on every
-address), and every DNS lookup timed out. The stack now sets the listening
-mode to `NONE` and gives dnsmasq `bind-dynamic`, which binds each address as
-it appears. (`BIND` and `bind-dynamic` together stop dnsmasq from starting.)
-The installer ends by asking the box for a name and an ad domain at its mesh
-address and says plainly whether it answers; run that check any time with
-`bash scripts/dns-check.sh`.
+Safe. The daemon, Pi-hole and Unbound share a network namespace that a
+separate holder container (`fips-dns-netns`) owns, so a daemon restart
+never strands the other two. If the holder itself restarts, Pi-hole, Unbound
+and the daemon each exit on their next healthcheck (about 15 seconds) and
+come back inside the new namespace. Expect DNS to drop for up to a minute
+while that happens. `bash scripts/healthcheck.sh` shows when it's back.
 
-## Linux crash-repair is intentionally skipped
+## Don't edit `dns-allow.nft` by hand
 
-`revert_stale_system_dns` doesn't run its full repair path on Linux after
-an unclean shutdown, because the pre-crash `resolv.conf` baseline doesn't
-survive a crash to compare against. This is a known, accepted gap — worth
-knowing since Linux servers are the most likely host for this stack. macOS
-and Windows crash-repair (stale resolver files / NRPT rules) are handled.
+`cfg/fips/fips.d/dns-allow.nft` is written by the hub from `cfg/allow.list`
+and replaced on every change. Edit the allow list instead, through the
+dashboard or `scripts/allow.sh`. If you add your own `*.nft` file to
+`cfg/fips/fips.d`, it's included too; the holder checks the whole rule set
+(`nft -c`) before loading, and keeps the old rules if the check fails.
 
-## The override is policy, not containment
+## An empty allow list blocks everyone
 
-A device owner can hand-edit their local `nvpn` config to opt out of the
-network DNS override. That's by design — this is a sovereignty tool, and
-every device answers to its own owner. Don't rely on the override as an
-enforcement mechanism against an uncooperative device owner.
+That's on purpose: the firewall is default-deny, and with no devices listed
+no DNS query from the mesh gets through.
+
+## Keep the server's key
+
+`cfg/fips/fips.key` is the server's identity. If it's lost, the server gets a
+new ID and mesh address on the next start, and every device has to be
+pointed at the new ones. Updating with the installer keeps it; uninstalling
+deletes it.
 
 ## Single point of failure
 
-One DNS stack instance is one point of failure for the whole fleet's DNS
-(by design — see "fail closed" in the [Introduction](README.md)). The override
-switch on the hub (see [Layer 3](layer-3-nostrvpn.md)) lives on the same box,
-so it is no help once the box is down. Recovery then is: restart the stack on
-the host (`docker compose up -d`); if the host itself is down, each device
-owner can opt out locally in their own nvpn config instead of waiting on the
-network setting. A second Pi-hole+Unbound instance as a fallback is a
-planned post-MVP improvement.
+One server is one point of failure for the DNS of every device pointed at it
+(by design, see "fail closed" in the [Introduction](README.md)). There's no
+network-wide switch: if the server is down, each device's owner turns the
+DNS override off in their own FIPS app, or you restart the stack on the
+server (`docker compose up -d`) and wait a minute.
 
-## nvpn is pinned to a commit, not a release
+## FIPS is pinned to a commit, not a release
 
-The stack builds `nostr-vpn` at one exact commit (`NVPN_COMMIT` in
-`docker-compose.yml`), taken from `master` of the btcforplebs/nostr-vpn fork.
-The build fetches that commit and refuses anything that isn't a full
-40-character SHA, so two installs never build different code. Every
-container image is pinned by digest for the same reason. To move to a
-newer nvpn, change the SHA in `docker-compose.yml` and `nvpn/Dockerfile`
-together; `scripts/check-pins.sh` catches a mismatch.
+The stack builds [jmcorgan/fips](https://github.com/jmcorgan/fips) at one
+exact commit, `6e44e88b7`, so two installs never build different code. Every
+container image is pinned by digest for the same reason, and
+`scripts/check-pins.sh` fails if anything is unpinned or out of step.
+
+## Docker Desktop and reboots
+
+On a Mac or Windows server the stack only comes back after a reboot if
+Docker Desktop starts with it. Turn that on in Docker Desktop's settings.

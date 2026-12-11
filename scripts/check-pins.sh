@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Fails if anything the stack builds is referenced by a name that can change
-# underneath us: an image without a digest, nvpn by anything but a full commit
+# underneath us: an image without a digest, FIPS by anything but a full commit
 # SHA, an ADD or git fetch of something not pinned to a checksum or commit, a
 # package manager allowed to re-resolve its lockfile, any RUN command the gate
 # has no rule for, or a compose build section that bypasses all of that. Two
 # installs of the same installer must build the same bits.
 #
-# Scope: build inputs, plus the compose settings that decide what the box
+# Scope: build inputs, plus the compose settings that decide what the server
 # exposes (pihole's FTLCONF keys, mounts, ports, network_mode, networks; see
 # the end of this file). What a container runs (CMD, ENTRYPOINT, compose
 # command:/entrypoint:, entrypoint.sh) is tracked code in the payload and is
@@ -257,13 +257,13 @@ for cf in $compose_files; do
         v=$(sed -E 's/[[:space:]]+#.*$//; s/[[:space:]]+$//; s/^["'"'"']//; s/["'"'"']$//' <<<"$b")
         # A build arg must be a literal. ${X:-pinned} is not a pin: .env or the
         # caller's environment supplies X, the gate reads the tree, and the two
-        # disagree with no warning (install.sh itself writes NVPN_REPO to .env).
+        # disagree with no warning.
         case "$v" in *'${'*|*'$'[A-Za-z_]*) fail "$cf build arg $a=$v is interpolated, so .env decides it; write the pinned value literally"; continue ;; esac
         if grep -Fqx -- "$a" <<<"$dockerfile_args"; then
           grep -Eq -- "$digest\$" <<<"$v" || fail "$cf build arg $a=$v is not pinned by digest"
-        elif [[ "$a" == NVPN_COMMIT ]] || grep -Fqx -- "$a" <<<"$gitref_args"; then
+        elif [[ "$a" == FIPS_COMMIT ]] || grep -Fqx -- "$a" <<<"$gitref_args"; then
           grep -Eqx '[0-9a-f]{40}' <<<"$v" || fail "$cf build arg $a=$v is not a full commit SHA"
-        elif [[ "$a" == NVPN_REPO ]]; then
+        elif [[ "$a" == FIPS_REPO ]]; then
           : # any repo is fine: the commit SHA proves the content, whatever served it
         else
           fail "$cf build arg '$a' has no rule in this gate (add one if it is safe)"
@@ -461,27 +461,27 @@ for bt in $(git ls-files '*book.toml'); do
   grep -Eq '^[[:space:]]*command[[:space:]]*=' "$bt" && fail "$bt sets a command for mdbook to run: $(grep -Em1 '^[[:space:]]*command[[:space:]]*=' "$bt")"
 done
 
-# nvpn source: a full SHA, and the same one everywhere it is defaulted.
-# Every NVPN_COMMIT a compose file sets, in map (`NVPN_COMMIT: x`) or list
-# (`- NVPN_COMMIT=x`) form. ${NVPN_COMMIT:-x} contributes x; a literal value
-# counts as itself, so `NVPN_COMMIT: main` cannot slip past.
+# FIPS source: a full SHA, and the same one everywhere it is defaulted.
+# Every FIPS_COMMIT a compose file sets, in map (`FIPS_COMMIT: x`) or list
+# (`- FIPS_COMMIT=x`) form. ${FIPS_COMMIT:-x} contributes x; a literal value
+# counts as itself, so `FIPS_COMMIT: main` cannot slip past.
 compose_shas() {
   local v
   while IFS= read -r v; do
     v=$(sed -E 's/[[:space:]]+#.*$//; s/[[:space:]]+$//; s/^["'"'"']//; s/["'"'"']$//' <<<"$v")
-    if [[ "$v" =~ ^\$\{NVPN_COMMIT:-(.*)\}$ ]]; then echo "${BASH_REMATCH[1]}"
+    if [[ "$v" =~ ^\$\{FIPS_COMMIT:-(.*)\}$ ]]; then echo "${BASH_REMATCH[1]}"
     else echo "$v"; fi
   done < <(for cf in $compose_files; do cat "$(yaml "$cf")"; done \
-             | grep -Eh '^[[:space:]]*(-[[:space:]]*)?NVPN_COMMIT[[:space:]]*[:=]' \
-             | sed -E 's/^[[:space:]]*(-[[:space:]]*)?NVPN_COMMIT[[:space:]]*[:=][[:space:]]*//' || true)
+             | grep -Eh '^[[:space:]]*(-[[:space:]]*)?FIPS_COMMIT[[:space:]]*[:=]' \
+             | sed -E 's/^[[:space:]]*(-[[:space:]]*)?FIPS_COMMIT[[:space:]]*[:=][[:space:]]*//' || true)
 }
 shas=$( { compose_shas
-          grep -Eih '^[[:space:]]*arg[[:space:]]+NVPN_COMMIT=' nvpn/Dockerfile | sed -E 's/^[[:space:]]*[Aa][Rr][Gg][[:space:]]+NVPN_COMMIT=//; s/[[:space:]]+$//' || true; } | sort -u)
-[[ -n "$shas" ]] || fail "no NVPN_COMMIT default found"
+          grep -Eih '^[[:space:]]*arg[[:space:]]+FIPS_COMMIT=' fips/Dockerfile | sed -E 's/^[[:space:]]*[Aa][Rr][Gg][[:space:]]+FIPS_COMMIT=//; s/[[:space:]]+$//' || true; } | sort -u)
+[[ -n "$shas" ]] || fail "no FIPS_COMMIT default found"
 for s in $shas; do
-  grep -Eqx '[0-9a-f]{40}' <<<"$s" || fail "NVPN_COMMIT default '$s' is not a full commit SHA"
+  grep -Eqx '[0-9a-f]{40}' <<<"$s" || fail "FIPS_COMMIT default '$s' is not a full commit SHA"
 done
-[[ $(wc -l <<<"$shas") -le 1 ]] || fail "NVPN_COMMIT defaults disagree: $(echo $shas)"
+[[ $(wc -l <<<"$shas") -le 1 ]] || fail "FIPS_COMMIT defaults disagree: $(echo $shas)"
 
 # Pi-hole settings that decide what listens on the mesh. They are pinned like
 # a digest: a literal value in the pihole service, never ${...}, because .env
@@ -548,12 +548,12 @@ done < <(sed -nE "s/^[[:space:]]*(-[[:space:]]*)?[\"']?(FTLCONF_[A-Za-z0-9_]+).*
 # so an FTLCONF setting there is invisible to every check above.
 grep -Eq '^[[:space:]]+env_file[[:space:]]*:' "$loaded" && fail "a compose service uses env_file:, whose contents this gate does not read"
 
-# What a service can reach and be reached by is as much a part of the box's
+# What a service can reach and be reached by is as much a part of the server's
 # exposure as the three FTLCONF values: a bind mount can drop a forward-zone
 # into /etc/unbound (sending every query to a third party) or config into
 # /etc/dnsmasq.d, a published port lands in the
 # host netns where the listener inventory never looks, and network_mode or a
-# new network moves a service out of, or adds an interface to, nvpn's netns.
+# new network moves a service out of, or adds an interface to, the shared netns.
 # Default-deny, like RUN commands: every service, every service key, every
 # top-level network key, and every item of the keys below must be one this
 # gate has a rule for. Each value is listed in both the canonical form compose
@@ -561,7 +561,7 @@ grep -Eq '^[[:space:]]+env_file[[:space:]]*:' "$loaded" && fail "a compose servi
 surface() {
   awk '
     function flush() { if (it != "") print svc "\t" key "\t" it; it = "" }
-    BEGIN { split("ports volumes network_mode devices cap_add networks", w, " "); for (i in w) W[w[i]] = 1 }
+    BEGIN { split("ports volumes network_mode devices cap_add networks sysctls", w, " "); for (i in w) W[w[i]] = 1 }
     {
       line = $0
       sub(/[[:space:]]+#.*$/, "", line); sub(/[[:space:]]+$/, "", line)
@@ -596,32 +596,33 @@ surface() {
     END { flush() }' "$1"
 }
 surface_allowed=$(cat <<'ALLOW'
-docs	ports	127.0.0.1:${DOCS_PORT:-8081}:80
-docs	networks	default
-hub	ports	${HUB_BIND:-127.0.0.1}:${HUB_PORT:-8080}:8080
-hub	ports	${HUB_BIND:-127.0.0.1}:${HUB_PANEL_PORT:-8083}:8092
-hub	networks	default
-hub	networks	dns-internal
-hub-mesh	network_mode	service:nvpn
-dns-lan	networks	dns-internal
-dns-lan	ports	${DNS_LAN_BIND:-127.0.0.1}:53:5353/udp
-dns-lan	ports	${DNS_LAN_BIND:-127.0.0.1}:53:5353/tcp
-web	ports	127.0.0.1:${WEB_UI_PORT:-8082}:8081
-web	networks	default
-web	volumes	source=nvpn-config;target=/root/.config/nvpn;type=volume;volume={}
-web	volumes	nvpn-config:/root/.config/nvpn
-nvpn	ports	${NVPN_LISTEN_PORT:-51820}:51820/udp
-nvpn	networks	dns-internal
-nvpn	cap_add	NET_ADMIN
-nvpn	devices	permissions=rwm;source=/dev/net/tun;target=/dev/net/tun
-nvpn	devices	/dev/net/tun:/dev/net/tun
-nvpn	volumes	source=nvpn-config;target=/root/.config/nvpn;type=volume;volume={}
-nvpn	volumes	nvpn-config:/root/.config/nvpn
-pihole	network_mode	service:nvpn
-pihole	cap_add	NET_BIND_SERVICE
+netns	ports	${FIPS_UDP_PORT:-21210}:2121/udp
+netns	ports	127.0.0.1:${PIHOLE_ADMIN_PORT:-8053}:80/tcp
+netns	networks	net
+netns	cap_add	NET_ADMIN
+netns	sysctls	net.ipv6.conf.all.disable_ipv6
+netns	volumes	./cfg/fips/fips.d:/etc/fips/fips.d:ro
+netns	volumes	read_only=true;source=./cfg/fips/fips.d;target=/etc/fips/fips.d;type=bind
+fips	network_mode	service:netns
+fips	cap_add	NET_ADMIN
+fips	cap_add	NET_RAW
+fips	devices	permissions=rwm;source=/dev/net/tun;target=/dev/net/tun
+fips	devices	/dev/net/tun:/dev/net/tun
+fips	volumes	./cfg/fips:/etc/fips
+fips	volumes	source=./cfg/fips;target=/etc/fips;type=bind
+unbound	network_mode	service:netns
+pihole	network_mode	service:netns
 pihole	volumes	source=pihole-config;target=/etc/pihole;type=volume;volume={}
 pihole	volumes	pihole-config:/etc/pihole
-unbound	networks	dns-internal
+hub	ports	${HUB_BIND:-127.0.0.1}:${HUB_PORT:-8080}:8080
+hub	networks	net
+hub	volumes	./cfg:/cfg
+hub	volumes	source=./cfg;target=/cfg;type=bind
+dns-lan	networks	net
+dns-lan	ports	${DNS_LAN_BIND:-127.0.0.1}:53:5353/udp
+dns-lan	ports	${DNS_LAN_BIND:-127.0.0.1}:53:5353/tcp
+docs	ports	127.0.0.1:${DOCS_PORT:-8081}:80
+docs	networks	default
 ALLOW
 )
 surface_files="$loaded"
@@ -629,15 +630,15 @@ for cf in $compose_files; do surface_files+=" $(yaml "$cf")"; done
 for f in $surface_files; do
   while IFS=$'\t' read -r s k v; do
     case "$s" in
-      docs|hub|hub-mesh|dns-lan|web|nvpn|pihole|unbound) ;;
-      @network:dns-internal|@network:default)
+      netns|fips|unbound|pihole|hub|dns-lan|docs) ;;
+      @network:net|@network:default)
         case "$k" in driver|internal|ipam|name) ;; *) fail "network ${s#@network:} sets $k, which this gate has no rule for (enable_ipv6 would give the bridge an address [::] listeners answer on)" ;; esac
         continue ;;
       @network:*) fail "a compose file defines network ${s#@network:}, which this gate has no rule for"; continue ;;
       *) fail "a compose file defines service $s, which this gate has no rule for"; continue ;;
     esac
     case "$k" in
-      build|cap_add|command|container_name|depends_on|devices|entrypoint|environment|healthcheck|image|logging|network_mode|networks|ports|profiles|restart|volumes) ;;
+      build|cap_add|command|container_name|depends_on|devices|entrypoint|environment|healthcheck|hostname|image|init|logging|network_mode|networks|ports|profiles|restart|sysctls|volumes) ;;
       *) fail "$s sets $k, a service key this gate has no rule for" ;;
     esac
     [[ -z "$v" ]] && continue
@@ -648,9 +649,9 @@ done
 # Required, not just allowed: every service caps its container log. Docker's
 # json-file driver keeps everything by default; on Docker Desktop a full VM disk
 # kills Pi-hole and with it DNS for the whole mesh. The driver is fixed too: a
-# syslog, gelf or fluentd driver would ship every log line off the box. Raw mode
+# syslog, gelf or fluentd driver would ship every log line off the server. Raw mode
 # sees the unexpanded alias, so it checks the alias and the anchor instead.
-for s in docs hub hub-mesh dns-lan web nvpn pihole unbound; do
+for s in netns fips unbound pihole hub dns-lan docs; do
   blk=$(awk -v s="$s" '$0 == "  " s ":" { a = 1; next }
                        a && /^  [^[:space:]#]/ { a = 0 }
                        a' "$loaded")
@@ -678,19 +679,6 @@ hub_blk=$(awk '$0 == "  hub:" { a = 1; next } a && /^  [^[:space:]#]/ { a = 0 } 
 grep -Eq '^[[:space:]]*(-[[:space:]]*)?HUB_BIND[[:space:]]*[:=][[:space:]]*["'"'"']?\$\{HUB_BIND:-127\.0\.0\.1\}["'"'"']?[[:space:]]*$' <<<"$hub_blk" \
   || fail "hub must set HUB_BIND: \${HUB_BIND:-127.0.0.1} in its environment, the same variable its port is published on"
 
-# Required, not just allowed: hub-mesh runs the gate, inside nvpn's netns. The
-# same image with no command is a whole hub, which with no password has no
-# login, and in nvpn's netns it would answer every device on the mesh.
-hubmesh_blk=$(awk '$0 == "  hub-mesh:" { a = 1; next } a && /^  [^[:space:]#]/ { a = 0 } a' "$loaded")
-if [[ -n "$hubmesh_blk" ]]; then
-  grep -Eq '^    command: \[?"?mesh-gate"?\]?$' <<<"$hubmesh_blk" \
-    || awk '/^    command:$/ { c = 1; next } c && /^      - / { print; exit } c { exit }' <<<"$hubmesh_blk" | grep -Eq '^      - "?mesh-gate"?$' \
-    || fail "hub-mesh must run command: [\"mesh-gate\"]; any other command runs a hub with no login on the mesh"
-  grep -Eq '^    entrypoint:' <<<"$hubmesh_blk" && fail "hub-mesh must not set entrypoint: the gate is /hub mesh-gate"
-  surface /dev/stdin <"$loaded" | grep -Fqx "hub-mesh	network_mode	service:nvpn" \
-    || fail "hub-mesh must set network_mode: service:nvpn"
-fi
-
 # Required, not just allowed: dns-lan runs the forwarder. The same image with
 # no command is a whole hub, which with no password has no login, on an address
 # the home network can reach.
@@ -707,27 +695,33 @@ if [[ -n "$dnslan_blk" ]]; then
 fi
 
 # Required, not just allowed: with listeningMode NONE these dnsmasq lines are
-# Pi-hole's whole listening config: the mesh tunnel, nvpn's dns-internal
-# interface (for dns-lan), bound per address and following address changes,
-# and nothing else. dnsmasq lines can open any listener or move any upstream.
-pihole_lines_ok='^interface=(\$\{NVPN_TUN_IFACE:-utun100\}|[A-Za-z0-9_.-]+);interface=eth0;bind-dynamic$'
+# Pi-hole's whole listening config: fips0 (the mesh, behind fips.nft's
+# default-deny and the allow list), eth0 (the stack's own bridge, for the hub
+# and dns-lan), bound per address and following address changes, and .fips
+# names to the FIPS daemon on loopback. dnsmasq lines can open any listener or
+# move any upstream, so the value is held exactly.
+pihole_lines_ok='interface=fips0;interface=eth0;bind-dynamic;server=/fips/::1#5354'
 n=0
 while IFS= read -r v; do
   n=$((n + 1))
-  [[ "$v" =~ $pihole_lines_ok ]] && [[ "$v" != "interface=eth0;"* ]] \
-    || fail "pihole FTLCONF_misc_dnsmasq_lines must be exactly \"interface=<tunnel>;interface=eth0;bind-dynamic\", not '$v'"
+  [[ "$v" == "$pihole_lines_ok" ]] \
+    || fail "pihole FTLCONF_misc_dnsmasq_lines must be exactly \"$pihole_lines_ok\", not '$v'"
 done < <(sed -nE "s/^[[:space:]]*(-[[:space:]]*)?[\"']?FTLCONF_misc_dnsmasq_lines[\"']?[[:space:]]*[:=][[:space:]]*//p" "$loaded" | sed -E "s/^[\"']//; s/[\"'][[:space:]]*$//")
 (( n > 0 )) || fail "pihole must set FTLCONF_misc_dnsmasq_lines: with listeningMode NONE they are its only listening config"
 
-# Required, not just allowed: pihole serves the mesh only from inside nvpn's netns.
-surface /dev/stdin <"$loaded" | grep -Fqx "pihole	network_mode	service:nvpn" \
-  || fail "pihole must set network_mode: service:nvpn in the compose files the installer loads"
+# Required, not just allowed: the daemon, Unbound and Pi-hole live in the
+# namespace owner's netns. Unbound listens on loopback only because that
+# loopback is Pi-hole's; Pi-hole sees fips0 only there.
+for s in fips unbound pihole; do
+  surface /dev/stdin <"$loaded" | grep -Fqx "$s	network_mode	service:netns" \
+    || fail "$s must set network_mode: service:netns in the compose files the installer loads"
+done
 
 # The prebuilt override (optional). It may do one thing: swap the services of
 # some or all of the images the stack builds from source for one ready-made
 # image each. An image left out is built from source; an image in it must be
 # the one this tree builds: its tag names a hash of its folder (and
-# NVPN_COMMIT for nvpn; scripts/lib/prebuilt-images.sh), and its digest is
+# FIPS_COMMIT for fips; scripts/lib/prebuilt-images.sh), and its digest is
 # what Docker checks every downloaded byte against. A tree that moved on (a
 # new commit, an edited entrypoint.sh, a docs page) fails here until someone
 # repins: scripts/repin-prebuilt.sh drops images not yet published for the new
@@ -759,20 +753,20 @@ if grep -Fqx -- "$prebuilt" <<<"$compose_files"; then
         if ! grep -Eq -- "$digest\$" <<<"$img"; then
           fail "$prebuilt $s image $img"
         elif [[ "${img%@*}" != "$want" ]]; then
-          fail "$prebuilt pins ${img%@*} for $s, but this tree builds $want. The image no longer matches $i/$([[ "$i" == nvpn ]] && echo " or NVPN_COMMIT"): run scripts/repin-prebuilt.sh, which pins it once published (every push to main publishes) and until then leaves it out, so $i builds from source"
+          fail "$prebuilt pins ${img%@*} for $s, but this tree builds $want. The image no longer matches $i/$([[ "$i" == fips ]] && echo " or FIPS_COMMIT"): run scripts/repin-prebuilt.sh, which pins it once published (every push to main publishes) and until then leaves it out, so $i builds from source"
         fi
         # The services sharing an image run one digest, not two pins of a tag.
         first=$(awk -F'\t' -v s="$(prebuilt_services "$i" | cut -d' ' -f1)" '$1 == s && $2 ~ /^    image:/ { sub(/^    image:[[:space:]]*/, "", $2); print $2 }' <<<"$shape")
         [[ "$img" == "$first" ]] || fail "$prebuilt: $s and $(prebuilt_services "$i" | cut -d' ' -f1) must run the same $i image"
         # The source build this replaces must be the one CI built: the image's
         # own folder as the whole context, its Dockerfile, and no build args
-        # beyond nvpn's (whose values the gate above holds to the Dockerfile).
+        # beyond fips's (whose values the gate above holds to the Dockerfile).
         blk=$(awk -v s="$s" '$0 == "  " s ":" { a = 1; next } a && /^  [^[:space:]#]/ { a = 0 } a' "$(yaml docker-compose.yml)")
         ctx=$(sed -nE 's/^      context:[[:space:]]*//p' <<<"$blk"); ctx=${ctx#"$root"/}; ctx=${ctx#./}
         [[ "$ctx" == "$i" ]] || fail "docker-compose.yml: $s builds from '$ctx', but its prebuilt image is built from $i/"
         df=$(sed -nE 's/^      dockerfile:[[:space:]]*//p' <<<"$blk")
         [[ -z "$df" || "$df" == Dockerfile ]] || fail "docker-compose.yml: $s builds $df, but its prebuilt image is built from $i/Dockerfile"
-        [[ "$i" == nvpn ]] || ! grep -Eq '^      args:' <<<"$blk" \
+        [[ "$i" == fips ]] || ! grep -Eq '^      args:' <<<"$blk" \
           || fail "docker-compose.yml: $s sets build args, which its prebuilt image was not built with"
       done
     done

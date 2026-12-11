@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# This box's address on the home network: the one it would use to reach the
+# This computer's address on the home network: the one it would use to reach the
 # internet, which is the LAN address behind a home router. Shared by
 # scripts/hub-lan.sh and scripts/dns-lan.sh. Sourced; defines lan_ip only.
 lan_ip() {

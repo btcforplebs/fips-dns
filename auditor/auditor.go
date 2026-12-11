@@ -1,7 +1,7 @@
 package main
 
 // The background auditor (design note 6.1, step 5.1). Client lookups are never
-// touched: the box keeps answering from its own Unbound. Names the box looked
+// touched: the server keeps answering from its own Unbound. Names the server looked
 // up are sampled onto a queue; a worker re-checks each one later against a
 // public resolver over Oblivious DoH, mixed with decoy names, and flags any
 // disagreement.
@@ -38,8 +38,8 @@ type Auditor struct {
 	queue []string
 }
 
-// Intake is called for every name the box resolved. It is cheap: one query
-// to the box's own Unbound, which already has the answer cached.
+// Intake is called for every name the server resolved. It is cheap: one query
+// to the server's own Unbound, which already has the answer cached.
 func (a *Auditor) Intake(name string) {
 	name, ok := normalize(name)
 	if !ok {
@@ -52,7 +52,7 @@ func (a *Auditor) Intake(name string) {
 		// resolver that is struggling gets checked rather than skipped.
 		a.Out.Count("intake_errors")
 	} else if w1.AD {
-		// Signed and validated by the box itself: no witness needed (6.1 step 2).
+		// Signed and validated by the server itself: no witness needed (6.1 step 2).
 		a.Out.Count("secure_skipped")
 		return
 	}
@@ -122,11 +122,11 @@ func (a *Auditor) check(name string, qtype uint16, decoy bool) {
 	rec.Route = route
 	switch {
 	case err1 != nil:
-		rec.Verdict = Verdict{Inconclusive, "box resolver: " + err1.Error()}
+		rec.Verdict = Verdict{Inconclusive, "server resolver: " + err1.Error()}
 	case err2 != nil:
 		rec.Verdict = Verdict{Inconclusive, "public resolver: " + err2.Error()}
 	default:
-		rec.Box, rec.Public = &w1, &w2
+		rec.Server, rec.Public = &w1, &w2
 		rec.Verdict = compare(w1, w2, a.ASN)
 	}
 	a.Out.Record(rec)
@@ -168,7 +168,7 @@ func qtypeName(t uint16) string {
 	return "A"
 }
 
-// SeenSet remembers which names the box has looked up before, as salted
+// SeenSet remembers which names the server has looked up before, as salted
 // hashes, so the state directory never holds a readable browsing history.
 type SeenSet struct {
 	salt []byte

@@ -1,6 +1,6 @@
 package main
 
-// Origin-ASN lookups through Team Cymru's DNS interface, asked via the box's
+// Origin-ASN lookups through Team Cymru's DNS interface, asked via the server's
 // own Unbound. Only addresses in a disagreement are looked up, so Cymru learns
 // a site's address only when the two witnesses already returned different
 // ones. A local IP-to-ASN table would remove that leak (design note 6.3).

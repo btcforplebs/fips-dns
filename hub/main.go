@@ -1,30 +1,32 @@
-// Command hub serves the sovereign-dns landing page: what's running, how to
-// reach it, and how to add a device — the things that otherwise require
-// reading `docker compose logs` and knowing which container to exec into.
+// Command hub is the fips-dns dashboard and helper: it shows whether this
+// server's DNS answers, who this server is on the FIPS mesh (npub, mesh
+// address, QR code) and which devices may use it, and it adds and removes
+// those devices. The allow list (/cfg/allow.list) is the only thing it
+// changes, and the firewall file the netns container loads follows from it
+// (allow.go). Everything else has an owner with its own UI: blocklists in
+// Pi-hole, the rest in .env.
 //
-// It is read-only with two exceptions. Every mutable setting in this stack
-// already has an owner with a UI (devices in the control panel, blocklists in
-// Pi-hole, the rest in .env), so the hub launches those rather than
-// re-implementing them badly. The exceptions both go through the control
-// panel's own API, behind the guards described in their files: the network
-// DNS override, the one setting this stack exists for (dns.go), and adding a
-// device from its join link (join.go), so a phone joins without a terminal.
-// The hub holds no credentials and never touches the Docker socket: status comes from probing
-// the services the same way a user would.
+// The same static binary is also the home-network DNS forwarder (dns-lan),
+// the terminal setup the installer runs (setup), the allow-list CLI (allow),
+// and its own healthcheck (health), because the image is scratch.
 //
-// Standard library only, on purpose. This page fronts an unauthenticated
-// admin surface, so it should be readable end to end by whoever is trusting
-// it.
+// The hub holds no credentials and never touches the Docker socket. Status
+// comes from asking Pi-hole the way a device would.
+//
+// Standard library only, on purpose: it should be readable end to end by
+// whoever is trusting it.
 package main
 
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -35,406 +37,41 @@ import (
 	"time"
 )
 
-const probeTimeout = 4 * time.Second
+const (
+	probeTimeout = 4 * time.Second
+	// Pi-hole on the internal bridge (eth0 in the netns container).
+	piholeDNSDefault = "10.232.53.10:53"
+	onlineGuideURL   = "https://github.com/btcforplebs/fips-dns/blob/main/docs/src/README.md"
+)
 
 type config struct {
-	listen       string
-	panelURL     string // reachable from the browser (host loopback)
-	panelAPI     string // reachable from this container (compose network)
-	piholeAddr   string // host:port on dns-internal
-	docsAddr     string // host:port on the compose network
-	unboundAddr  string // host:port on dns-internal
-	piholeWebURL string // what the browser should open, filled with the mesh IP
-	docsURL      string // what the browser should open
-	envSettings  []setting
-	mock         string        // HUB_MOCK: render a canned state instead of probing (screenshots, demos)
-	checkName    string        // unique name a device can look up to prove it resolves through Pi-hole
-	csrfToken    string        // per process; every form that changes something must echo it
-	auth         *auth         // login for home-network access (auth.go); nil or no password: none
-	mesh         bool          // HUB_MESH=on: the hub also answers the mesh, through the gate (mesh.go)
-	lanPanelPort string        // the control panel on the home network, behind the login (lanpanel.go); "" when off
-	backups      *backupMemory // which networks have had a backup DNS box (alerts.go)
+	listen     string
+	cfgDir     string // HUB_CFG_DIR: allow.list and fips/ live here
+	piholeDNS  string // host:port Pi-hole answers DNS on
+	docsAddr   string // host:port of the docs container on the compose network
+	docsURL    string // the docs as the browser on this computer opens them
+	piholeURL  string // Pi-hole admin as the browser on this computer opens it
+	hostAddr   string // FIPS_DNS_HOST_ADDR: this computer's LAN address, display only
+	udpPort    string // FIPS_UDP_PORT: where devices link to this server
+	checkName  string // a name nobody else looks up, for checking a device
+	csrfToken  string // per process; every form that changes something must echo it
+	auth       *auth  // login for home-network access (auth.go)
+	probeNames func() (piholeName, lookupName string)
 }
-
-type setting struct {
-	Name      string
-	Value     string
-	ChangedIn string
-}
-
-// tick is the subset of the control panel's state we render. The panel's own
-// UI is driven by this same payload, so it stays in step with the daemon
-// without us parsing config.toml.
-type tick struct {
-	DaemonRunning bool          `json:"daemonRunning"`
-	OwnNpub       string        `json:"ownNpub"`
-	NetworkID     string        `json:"networkId"`
-	TunnelIP      string        `json:"tunnelIp"`
-	MagicDNS      string        `json:"magicDnsSuffix"`
-	Networks      []tickNetwork `json:"networks"`
-	// VPNEnabled is false once someone presses Disconnect in the control
-	// panel: the daemon keeps running, but this box stops carrying the mesh.
-	VPNEnabled bool   `json:"vpnEnabled"`
-	VPNStatus  string `json:"vpnStatus"`
-	// The panel's own build and the daemon's, from the state file the daemon
-	// writes. Both carry "+<commit>" on images built with NVPN_BUILD_COMMIT
-	// (nvpn/Dockerfile), so two images of the same release still differ.
-	AppVersion    string `json:"appVersion"`
-	DaemonVersion string `json:"daemonBinaryVersion"`
-}
-
-type tickNetwork struct {
-	ID                  string   `json:"id"` // config-local id; the panel's write routes key on this
-	Name                string   `json:"name"`
-	NetworkID           string   `json:"networkId"`
-	Enabled             bool     `json:"enabled"`
-	LocalIsAdmin        bool     `json:"localIsAdmin"`
-	AdminNpubs          []string `json:"adminNpubs"`
-	DNSNodeNpub         string   `json:"dnsNodeNpub"`
-	DNSOverride         bool     `json:"dnsOverride"`
-	LocalIsDNSNode      bool     `json:"localIsDnsNode"`
-	InboundJoinRequests []struct {
-		Npub string `json:"npub"`
-	} `json:"inboundJoinRequests"`
-	Participants []tickParticipant `json:"participants"`
-	// Devices this admin removed. Nil when the panel predates the list (it
-	// sends none at all), which is also how the hub knows the panel can't add
-	// a box as a backup in one step (boxjoin.go): both came in one build.
-	RemovedDevices *[]tickRemoved `json:"removedDevices"`
-}
-
-type tickRemoved struct {
-	Npub  string `json:"npub"`
-	Alias string `json:"alias"`
-}
-
-type tickParticipant struct {
-	Alias     string `json:"alias"`
-	Npub      string `json:"npub"`
-	TunnelIP  string `json:"tunnelIp"`
-	Reachable bool   `json:"reachable"`
-	State     string `json:"state"`
-	// The box's own entry reads false while it waits for the admin's
-	// signed roster after a manual join (boxjoin.go), true once in.
-	RosterAccepted bool `json:"rosterAccepted"`
-	// Presence over the relays is not a data path. A device can be
-	// "online" here and still pass no traffic, so this is what
-	// separates an amber tile from a green one.
-	DirectProbePending bool   `json:"fipsDirectProbePending"`
-	TransportType      string `json:"fipsTransportType"`
-	StatusText         string `json:"statusText"`
-	// Its part in the network's DNS: the DNS box, or one of its backups.
-	ServesDNS       bool `json:"servesNetworkDns"`
-	ServesDNSBackup bool `json:"servesNetworkDnsBackup"`
-}
-
-type tile struct {
-	Name   string
-	State  string // "up", "down", "warn"
-	Detail string
-}
-
-type device struct {
-	Alias    string
-	Npub     string
-	TunnelIP string
-	Carrying bool
-	Detail   string
-	Role     string // "DNS box", "backup DNS box", or ""
-}
-
-type page struct {
-	Tiles        []tile
-	PendingJoins int
-	PanelURL     string
-	PiholeURL    string
-	MeshURL      string // this dashboard from any device on the mesh (HUB_MESH=on)
-	MeshPanelURL string // the VPN control panel from the mesh (HUB_MESH=on)
-	PanelOnMesh  bool   `json:"-"` // the reader came over the mesh, so PanelURL is MeshPanelURL
-	// PanelOffHere: the reader is on another computer and no route to the
-	// control panel reaches them, so the page says where it is instead of
-	// linking to the box's loopback.
-	PanelOffHere  bool `json:"-"`
-	DocsURL       string
-	OwnNpub       string
-	NetworkID     string
-	NetworkName   string
-	AddReady      bool // gates the Add-a-device card: this box knows its own device ID and network
-	Devices       []device
-	MeshSummary   string
-	MeshState     string
-	Settings      []setting
-	OverrideState string // "on", "off", or "unknown" when the panel did not answer
-	DNS           dnsControl
-	Error         string
-	GeneratedAt   string
-
-	// Raw facts behind the tiles. The setup wizard (wizard.go) decides which
-	// step a newcomer is on from these, so it never re-probes anything.
-	DaemonUp  bool
-	PanelUp   bool
-	PiholeUp  bool
-	UnboundUp bool
-	Covered   int // devices that actually get DNS through this box
-	CheckName string
-	FirstRun  bool // no device besides this box has ever joined
-
-	// A second DNS box (boxjoin.go). JoinCode is what this box shows for
-	// another box to join it: only when it runs its own network. Member: this
-	// box asked to join another box's network; Admitted: that box's roster
-	// has taken it in. AdminNpub is that other box.
-	JoinCode  string
-	Member    bool
-	Admitted  bool
-	AdminNpub string
-	OwnBackup bool // the first box's roster makes this box a backup DNS box
-
-	// Things that need the reader now (alerts.go), worst first.
-	Alerts []alert
-	// Devices removed from this network, each with a Re-add button.
-	Removed []tickRemoved
-	// Backups: how many devices on the network are backup DNS boxes.
-	Backups int
-	// HasDNSBox: the network has a DNS box, so a box can join as its backup.
-	HasDNSBox bool
-
-	// Request-scoped, never part of /api/status: the form token, and which
-	// confirmation (if any) the dashboard is asking for.
-	CSRF string `json:"-"`
-	// Remote: the reader addressed the hub by a non-loopback name, so links
-	// to services published on the box's loopback (the control panel) cannot
-	// open for them. Login: pages are behind the hub password (auth.go).
-	Remote  bool   `json:"-"`
-	Login   bool   `json:"-"`
-	Confirm string `json:"-"`
-	AddFrom string `json:"-"` // where the add-device form returns to ("setup" or the dashboard)
-
-	network *tickNetwork // the network the DNS switch acts on
-	ownNpub string
-	// Why network is nil although the panel answered. Empty means the panel
-	// itself is the problem.
-	noNetwork string
-}
-
-func main() {
-	// The same binary is the mesh gate (mesh.go), which runs in nvpn's
-	// namespace and has no shell for a healthcheck, and the home-network DNS
-	// forwarder (dnslan.go).
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "mesh-gate":
-			runMeshGate()
-			return
-		case "mesh-health":
-			os.Exit(meshHealth())
-		case "dns-lan":
-			runDNSLAN()
-			return
-		case "dns-lan-health":
-			os.Exit(dnsLANHealth())
-		case "setup":
-			// Device setup in the terminal (termsetup.go), run by install.sh.
-			os.Exit(runSetup(os.Args[2:]))
-		default:
-			log.Fatalf("hub: unknown command %q", os.Args[1])
-		}
-	}
-
-	cfg := loadConfig()
-	a, err := newAuth(env("HUB_BIND", "127.0.0.1"), os.Getenv("HUB_PASSWORD"))
-	if err != nil {
-		log.Fatalf("hub: %v", err)
-	}
-	cfg.auth = a
-	cfg.mesh = meshOn()
-	if err := meshNeedsLogin(cfg.mesh, a); err != nil {
-		log.Fatalf("hub: %v", err)
-	}
-	if a.enabled() {
-		log.Printf("hub: home-network access on (published on %s), pages need the hub password", env("HUB_BIND", "127.0.0.1"))
-	}
-	cfg.lanPanelPort = lanPanelPort(a)
-	mux := newMux(cfg)
-
-	if cfg.lanPanelPort != "" {
-		log.Printf("hub: control panel on the home network (port %s, published as %s), behind the hub password", lanPanelListen, cfg.lanPanelPort)
-		lanPanelServer := &http.Server{
-			Addr:              lanPanelListen,
-			Handler:           lanPanel(cfg.auth, cfg.panelAPI),
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		go func() { log.Fatal(lanPanelServer.ListenAndServe()) }()
-	}
-
-	if cfg.mesh {
-		gate, err := netip.ParseAddr(env("HUB_MESH_GATE", "172.28.53.10"))
-		if err != nil {
-			log.Fatalf("hub: HUB_MESH_GATE: %v", err)
-		}
-		log.Printf("hub: mesh access on (port %s, from the gate at %s), pages need the hub password", meshHubListen, gate)
-		meshServer := &http.Server{
-			Addr:              meshHubListen,
-			Handler:           meshHandler(gate, mux),
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		go func() { log.Fatal(meshServer.ListenAndServe()) }()
-		log.Printf("hub: control panel on the mesh (port %s, from the gate at %s), behind the hub password", meshPanelHubListen, gate)
-		panelServer := &http.Server{
-			Addr:              meshPanelHubListen,
-			Handler:           meshHandler(gate, meshPanel(cfg.auth, cfg.panelAPI)),
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		go func() { log.Fatal(panelServer.ListenAndServe()) }()
-	}
-
-	log.Printf("hub: listening on %s", cfg.listen)
-	server := &http.Server{
-		Addr:              cfg.listen,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	log.Fatal(server.ListenAndServe())
-}
-
-// newMux wires the routes, behind the login when there is one. Split from
-// main so tests can serve a request against a config whose probes point at
-// nothing.
-func newMux(cfg config) http.Handler {
-	tmpl := template.Must(template.Must(template.Must(template.New("page").Parse(pageHTML)).Parse(addCardHTML)).Parse(boxCardHTML))
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
-		data := cfg.buildPage(r.Context())
-		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(data); err != nil {
-			log.Printf("hub: encoding status: %v", err)
-		}
-	})
-	// The dashboard, always. "/" also lands here once at least one device has
-	// joined; before that it sends a newcomer to the wizard, because a status
-	// grid means nothing to someone who has not added a device yet.
-	mux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
-		data := cfg.buildPage(r.Context())
-		data.CSRF = cfg.csrfToken
-		cfg.viewer(&data, r)
-		data.Confirm = r.URL.Query().Get("confirm")
-		noFraming(w)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := tmpl.Execute(w, data); err != nil {
-			log.Printf("hub: rendering page: %v", err)
-		}
-	})
-	mux.HandleFunc("/setup", cfg.serveWizard)
-	mux.HandleFunc("/dns", cfg.serveDNS(tmpl))
-	mux.HandleFunc("/devices/add", cfg.serveAddDevice)
-	mux.HandleFunc("/devices/add-box", cfg.serveAddBox)
-	mux.HandleFunc("/devices/readd", cfg.serveReAdd)
-	mux.HandleFunc("/setup/join", cfg.serveJoinFirstBox)
-	mux.HandleFunc("/assets/scan.js", serveScript("scan.js", scanJS))
-	mux.HandleFunc("/assets/jsqr.js", serveScript("jsqr.js", jsQRSource))
-	mux.HandleFunc("/assets/qrcode.js", serveScript("qrcode.js", qrcodeGenSource))
-	mux.Handle("/docs/", docsProxy(cfg.docsAddr))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		data := cfg.buildPage(r.Context())
-		// A second box waiting for the first box to add it is not set up
-		// yet either, though its roster already lists that box.
-		if data.FirstRun || (data.Member && !data.Admitted) {
-			http.Redirect(w, r, "/setup", http.StatusFound)
-			return
-		}
-		data.CSRF = cfg.csrfToken
-		cfg.viewer(&data, r)
-		noFraming(w)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if err := tmpl.Execute(w, data); err != nil {
-			log.Printf("hub: rendering page: %v", err)
-		}
-	})
-	return cfg.hostGuard(cfg.auth.wrap(mux))
-}
-
-// hostGuard turns away a request for any page or API under a name this box
-// does not answer to. hostAllowed already guards the routes that change
-// things; reads need it too: a DNS-rebinding page that reaches an unlocked hub
-// could otherwise read /api/status and the dashboard, which hold the box's
-// device names and the form token. With a login, hostAllowed is always true
-// and the session cookie is the guard.
-func (c config) hostGuard(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !c.hostAllowed(r.Host) {
-			http.Error(w, "this page is only served at localhost", http.StatusForbidden)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// viewer fills in what depends on who is looking rather than on the box.
-func (c config) viewer(p *page, r *http.Request) {
-	p.Remote = !loopbackHost(r.Host)
-	p.Login = c.auth.enabled()
-	// Over the mesh the panel opens at its own mesh port, and from the home
-	// network at the hub's panel port, both behind the same login (mesh.go,
-	// lanpanel.go).
-	switch {
-	case fromMeshGate(r) && p.MeshPanelURL != "":
-		p.PanelURL = p.MeshPanelURL
-		p.PanelOnMesh = true
-	case fromMeshGate(r):
-		p.PanelOffHere = true
-	case p.Remote && c.lanPanelPort != "":
-		p.PanelURL = lanPanelURL(r.Host, c.lanPanelPort)
-	case p.Remote:
-		p.PanelOffHere = true
-	}
-	// The docs' own port is on the box's loopback; from elsewhere, read them
-	// through the hub (docsProxy). The online guide needs no help.
-	if p.Remote && p.DocsURL != "" && p.DocsURL != onlineGuideURL {
-		p.DocsURL = "/docs/"
-	}
-}
-
-// hostAllowed is the DNS-rebinding guard for the routes that change things.
-// Without a login, only a loopback Host is legitimate (the hub is published
-// on loopback only). With one, the session cookie is the guard: a rebinding
-// page arrives under its own name, so its requests carry no session and never
-// get this far (auth.go).
-func (c config) hostAllowed(host string) bool {
-	return loopbackHost(host) || c.auth.enabled()
-}
-
-// onlineGuideURL is the guide the dashboard links to when the box does not
-// run its own docs container: the same pages, rendered by GitHub.
-const onlineGuideURL = "https://github.com/btcforplebs/sovereign-dns/blob/main/docs/src/README.md"
 
 func loadConfig() config {
-	webPort := env("WEB_UI_PORT", "8082")
 	docsPort := env("DOCS_PORT", "8081")
-	piholePort := env("PIHOLE_WEB_PORT", "80")
 	return config{
-		mock:        env("HUB_MOCK", ""),
-		backups:     &backupMemory{},
-		checkName:   newCheckName(),
-		csrfToken:   newCSRFToken(),
-		listen:      env("HUB_LISTEN", ":8080"),
-		panelURL:    fmt.Sprintf("http://localhost:%s", webPort),
-		panelAPI:    env("PANEL_API", "http://sovereign-dns-web:8081"),
-		piholeAddr:  env("PIHOLE_ADDR", "172.28.53.10:"+piholePort),
-		unboundAddr: env("UNBOUND_ADDR", "172.28.53.11:53"),
-		docsAddr:    env("DOCS_ADDR", "sovereign-dns-docs:80"),
-		docsURL:     fmt.Sprintf("http://localhost:%s", docsPort),
-		envSettings: []setting{
-			{"Pi-hole password", "set during install", ".env"},
-			{"Timezone", env("TZ", "UTC"), ".env"},
-			{"Control panel port", webPort, ".env"},
-			{"Docs port", docsPort, ".env"},
-			{"Pi-hole web port", piholePort, ".env"},
-			{"Recursion", "no forwarders, root servers only", "built in"},
-		},
+		listen:    env("HUB_LISTEN", ":8080"),
+		cfgDir:    env("HUB_CFG_DIR", "/cfg"),
+		piholeDNS: env("PIHOLE_DNS", piholeDNSDefault),
+		docsAddr:  env("DOCS_ADDR", "fips-dns-docs:80"),
+		docsURL:   "http://localhost:" + docsPort,
+		piholeURL: "http://localhost:" + env("PIHOLE_ADMIN_PORT", "8053") + "/admin",
+		hostAddr:  env("FIPS_DNS_HOST_ADDR", ""),
+		udpPort:   env("FIPS_UDP_PORT", "21210"),
+		checkName: newCheckName(),
+		csrfToken: newCSRFToken(),
 	}
 }
 
@@ -445,248 +82,330 @@ func env(key, fallback string) string {
 	return fallback
 }
 
+func main() {
+	if len(os.Args) > 1 {
+		cfgDir := env("HUB_CFG_DIR", "/cfg")
+		switch os.Args[1] {
+		case "dns-lan":
+			runDNSLAN()
+			return
+		case "dns-lan-health":
+			os.Exit(dnsLANHealth())
+		case "setup":
+			os.Exit(runSetup(os.Args[2:], loadConfig(), os.Stdin, os.Stdout))
+		case "allow":
+			os.Exit(runAllow(os.Args[2:], cfgDir, os.Stdout, os.Stderr))
+		case "node":
+			os.Exit(runNode(cfgDir, os.Stdout, os.Stderr))
+		case "health":
+			os.Exit(runHealth(env("HUB_LISTEN", ":8080")))
+		default:
+			fmt.Fprintf(os.Stderr, "hub: unknown command %q (dns-lan, dns-lan-health, setup, allow, node, health)\n", os.Args[1])
+			os.Exit(2)
+		}
+	}
+
+	cfg := loadConfig()
+	a, err := newAuth(env("HUB_BIND", "127.0.0.1"), os.Getenv("HUB_PASSWORD"))
+	if err != nil {
+		log.Fatalf("hub: %v", err)
+	}
+	cfg.auth = a
+	if a.enabled() {
+		log.Printf("hub: home-network access on (published on %s), pages need the hub password", env("HUB_BIND", "127.0.0.1"))
+	}
+	// A list edited by hand takes effect now, not at the next edit.
+	if changed, err := syncNFT(cfg.cfgDir); err != nil {
+		log.Printf("hub: writing the DNS firewall file: %v", err)
+	} else if changed {
+		log.Printf("hub: rewrote %s from %s", nftPath(cfg.cfgDir), allowPath(cfg.cfgDir))
+	}
+
+	log.Printf("hub: listening on %s", cfg.listen)
+	server := &http.Server{
+		Addr:              cfg.listen,
+		Handler:           newMux(cfg),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Fatal(server.ListenAndServe())
+}
+
+// runNode is `hub node`: this server's npub and mesh address, tab-separated.
+func runNode(cfgDir string, out, errOut io.Writer) int {
+	n, err := readNode(cfgDir)
+	if err != nil {
+		fmt.Fprintln(errOut, err)
+		return 1
+	}
+	fmt.Fprintf(out, "%s\t%s\n", n.Npub, n.Addr)
+	return 0
+}
+
+// runHealth is `hub health`, the compose healthcheck: 0 when the dashboard
+// answers.
+func runHealth(listen string) int {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return 1
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://" + net.JoinHostPort(host, port) + "/healthz")
+	if err != nil {
+		return 1
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+
+// node is this server on the FIPS mesh.
+type node struct {
+	Npub string
+	Addr netip.Addr
+}
+
+var errNoNode = errors.New("this server's FIPS key isn't there yet (fips/fips.pub): the FIPS daemon creates it on its first start")
+
+// readNode reads fips/fips.pub, which holds the npub (or, from some builds,
+// the key as 64 hex characters).
+func readNode(cfgDir string) (node, error) {
+	data, err := os.ReadFile(cfgDir + "/fips/fips.pub")
+	if errors.Is(err, os.ErrNotExist) {
+		return node{}, errNoNode
+	}
+	if err != nil {
+		return node{}, fmt.Errorf("can't read this server's FIPS key: %w", err)
+	}
+	s := strings.TrimSpace(string(data))
+	if len(s) == 64 {
+		if raw, err := hex.DecodeString(s); err == nil {
+			var k [32]byte
+			copy(k[:], raw)
+			return node{Npub: encodeNpub(k), Addr: meshAddrOfKey(k)}, nil
+		}
+	}
+	npub, addr, err := meshAddr(s)
+	if err != nil {
+		return node{}, fmt.Errorf("fips/fips.pub doesn't hold a key the hub can read: %v", err)
+	}
+	return node{Npub: npub, Addr: addr}, nil
+}
+
+// --- the dashboard ---------------------------------------------------------
+
+type tile struct {
+	Name   string
+	State  string // "up", "down", "warn"
+	Detail string
+}
+
+type alert struct {
+	Level  string // "down" or "warn"
+	Title  string
+	Detail string
+}
+
+type deviceView struct {
+	Npub  string
+	Short string
+	Name  string
+	Addr  string
+}
+
+type page struct {
+	Tiles     []tile
+	Alerts    []alert
+	Npub      string
+	MeshAddr  string
+	NodeError string
+	LinkAddr  string // where devices link: address:port (UDP)
+	LinkKnown bool   // the address is known, not a placeholder
+	Devices   []deviceView
+	Bad       []badLine
+	PiholeUp  bool
+	LookupsUp bool
+	PiholeURL string
+	DocsURL   string
+	CheckName string
+
+	// Request-scoped, never part of /api/status.
+	CSRF          string      `json:"-"`
+	Remote        bool        `json:"-"` // the reader is on another computer
+	Login         bool        `json:"-"`
+	Error         string      `json:"-"`
+	Notice        string      `json:"-"`
+	ConfirmAdd    *deviceView `json:"-"`
+	ConfirmRemove *deviceView `json:"-"`
+	AddNpub       string      `json:"-"`
+	AddName       string      `json:"-"`
+	GeneratedAt   string      `json:"-"`
+}
+
+func newMux(cfg config) http.Handler {
+	tmpl := template.Must(template.New("page").Parse(pageHTML))
+
+	mux := http.NewServeMux()
+	dashboard := func(w http.ResponseWriter, r *http.Request) {
+		p := cfg.buildPage(r.Context())
+		cfg.viewer(&p, r)
+		switch r.URL.Query().Get("done") {
+		case "added":
+			p.Notice = "Device allowed. It can use this server for DNS within a few seconds."
+		case "removed":
+			p.Notice = "Device removed. It can no longer use this server for DNS."
+		}
+		render(w, tmpl, p, http.StatusOK)
+	}
+	mux.HandleFunc("GET /dashboard", dashboard)
+	mux.HandleFunc("GET /{$}", dashboard)
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(cfg.buildPage(r.Context())); err != nil {
+			log.Printf("hub: encoding status: %v", err)
+		}
+	})
+	mux.HandleFunc("/devices/add", cfg.serveAdd(tmpl))
+	mux.HandleFunc("/devices/remove", cfg.serveRemove(tmpl))
+	mux.HandleFunc("GET /assets/qrcode.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		fmt.Fprint(w, qrcodeGenSource)
+	})
+	mux.Handle("/docs/", docsProxy(cfg.docsAddr))
+
+	guarded := cfg.hostGuard(cfg.auth.wrap(mux))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The healthcheck says only "ok", so it needs no login.
+		if r.URL.Path == "/healthz" {
+			w.Header().Set("Content-Type", "text/plain")
+			fmt.Fprintln(w, "ok")
+			return
+		}
+		guarded.ServeHTTP(w, r)
+	})
+}
+
+// hostGuard turns away any request under a name this server does not answer
+// to. Without a login only a loopback name is legitimate (the hub is
+// published on loopback only), so a DNS-rebinding page, which arrives under
+// its own name, can neither read the page (which carries the form token) nor
+// post to it. With a login, the session cookie is the guard (auth.go).
+func (c config) hostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !c.hostAllowed(r.Host) {
+			http.Error(w, "this page is only served at localhost", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (c config) hostAllowed(host string) bool {
+	return loopbackHost(host) || c.auth.enabled()
+}
+
+// viewer fills in what depends on who is looking.
+func (c config) viewer(p *page, r *http.Request) {
+	p.CSRF = c.csrfToken
+	p.Remote = !loopbackHost(r.Host)
+	p.Login = c.auth.enabled()
+	// The docs container is published on this computer's loopback; from
+	// elsewhere, read it through the hub (docsProxy).
+	if p.Remote && p.DocsURL != onlineGuideURL {
+		p.DocsURL = "/docs/"
+	}
+}
+
 func (c config) buildPage(ctx context.Context) page {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout+time.Second)
 	defer cancel()
 
+	piholeName, lookupName := "pi.hole.", randomLookupName()
+	if c.probeNames != nil {
+		piholeName, lookupName = c.probeNames()
+	}
 	var (
 		wg                          sync.WaitGroup
-		state                       tick
-		tickErr                     error
-		piholeUp, docsUp, unboundUp bool
-		panelUp                     bool
+		piholeUp, lookupsUp, docsUp bool
 	)
-
-	if c.mock != "" {
-		m := mockState(c.mock)
-		state, tickErr = m.tick, m.tickErr
-		if m.hadBackup && len(state.Networks) > 0 {
-			c.backups.note(state.Networks[0].NetworkID, 1)
-		}
-		panelUp, piholeUp, docsUp, unboundUp = m.panelUp, m.piholeUp, m.docsUp, m.unboundUp
-	} else {
-		wg.Add(5)
-		go func() { defer wg.Done(); state, tickErr = c.fetchTick(ctx) }()
-		go func() { defer wg.Done(); panelUp = probeHTTP(ctx, c.panelAPI+"/api/health") }()
-		go func() { defer wg.Done(); piholeUp = probeHTTP(ctx, "http://"+c.piholeAddr+"/admin/login") }()
-		go func() { defer wg.Done(); docsUp = probeHTTP(ctx, "http://"+c.docsAddr+"/") }()
-		go func() { defer wg.Done(); unboundUp = probeDNS(ctx, c.unboundAddr) }()
-		wg.Wait()
-	}
+	wg.Add(3)
+	go func() { defer wg.Done(); piholeUp = probeDNSName(ctx, c.piholeDNS, piholeName) }()
+	go func() { defer wg.Done(); lookupsUp = probeDNSName(ctx, c.piholeDNS, lookupName) }()
+	go func() { defer wg.Done(); docsUp = probeHTTP(ctx, "http://"+c.docsAddr+"/") }()
+	wg.Wait()
 
 	p := page{
-		PanelURL:    c.panelURL,
-		Settings:    c.envSettings,
-		GeneratedAt: time.Now().Format("15:04:05"),
-		DaemonUp:    state.DaemonRunning,
-		PanelUp:     panelUp,
 		PiholeUp:    piholeUp,
-		UnboundUp:   unboundUp,
+		LookupsUp:   lookupsUp,
+		PiholeURL:   c.piholeURL,
+		DocsURL:     onlineGuideURL,
 		CheckName:   c.checkName,
-		// "No device has joined" is only knowable when the panel answered.
-		// If it did not, this is a box in an unknown state, and the
-		// dashboard (which shows the error) is the right page for that;
-		// sending the reader to the wizard would tell an established box
-		// it is brand new.
-		FirstRun: tickErr == nil,
+		GeneratedAt: time.Now().Format("15:04:05"),
 	}
-	if tickErr != nil {
-		p.Error = "Can't reach the VPN control panel, so device and network details are unavailable: " + tickErr.Error()
-	}
-
-	daemon := tile{Name: "VPN daemon", State: "down", Detail: "unreachable"}
-	if state.DaemonRunning {
-		daemon = tile{Name: "VPN daemon", State: "up", Detail: "running"}
-	}
-	p.Tiles = append(p.Tiles,
-		daemon,
-		boolTile("Control panel", panelUp, "up", "down"),
-		boolTile("Pi-hole", piholeUp, "filtering", "unreachable"),
-		boolTile("Unbound", unboundUp, "resolving, no forwarders", "unreachable"),
-	)
-	// Only when the opt-in docs container runs: a box without it is not
-	// missing anything, so a red "down" tile would be a false alarm.
-	if docsUp {
-		p.Tiles = append(p.Tiles, boolTile("Docs", docsUp, "up", "down"))
-	}
-
-	p.OwnNpub = state.OwnNpub
-	p.NetworkID = state.NetworkID
-	// Unknown until the panel says otherwise: a dead panel must not read as a
-	// default-looking "off".
-	p.OverrideState = "unknown"
-	if tickErr == nil && len(state.Networks) == 0 {
-		p.noNetwork = "No network has been joined or created yet, so there is nothing to switch. Set one up in the control panel first."
-	}
-	if len(state.Networks) > 0 {
-		net, matched := activeNetwork(state)
-		p.NetworkName = net.Name
-		p.PendingJoins = len(net.InboundJoinRequests)
-		if tickErr == nil && !matched {
-			p.noNetwork = "The control panel lists more than one network but doesn't say which one is running, so the switch can't tell which to change."
-		}
-		if tickErr == nil && matched {
-			p.network = &net
-			p.ownNpub = state.OwnNpub
-			p.OverrideState = "off"
-			if net.DNSOverride {
-				p.OverrideState = "on"
-			}
-		}
-		if net.NetworkID != "" {
-			p.NetworkID = net.NetworkID
-		}
-
-		if tickErr == nil && matched {
-			if net.LocalIsAdmin {
-				p.JoinCode = joinCode(state.OwnNpub, net.NetworkID)
-			} else {
-				p.Member = true
-				for _, a := range net.AdminNpubs {
-					if a != state.OwnNpub {
-						p.AdminNpub = a
-						break
-					}
-				}
-				for _, participant := range net.Participants {
-					if participant.Npub != "" && participant.Npub == state.OwnNpub {
-						p.Admitted = participant.RosterAccepted
-						p.OwnBackup = participant.ServesDNSBackup
-					}
-				}
-			}
-		}
-
-		p.HasDNSBox = tickErr == nil && matched && net.DNSNodeNpub != ""
-		if tickErr == nil && matched && net.LocalIsAdmin && net.RemovedDevices != nil {
-			p.Removed = *net.RemovedDevices
-		}
-		for _, participant := range net.Participants {
-			if participant.ServesDNSBackup {
-				p.Backups++
-			}
-		}
-
-		carrying := 0
-		for _, participant := range net.Participants {
-			// This box itself. Its state only reads "local" once the daemon
-			// has settled; in the first seconds it can be anything, and
-			// counting it then tells the wizard a device has joined.
-			if participant.State == "local" || (participant.Npub != "" && participant.Npub == state.OwnNpub) {
-				continue
-			}
-			// A device only actually gets sovereign DNS if packets reach it,
-			// so this tracks the daemon's own ✓/✗ rather than roster
-			// membership. Note what is deliberately *not* required: a direct
-			// probe. Relayed paths carry traffic fine and stay
-			// "probing direct" indefinitely, so requiring a direct path here
-			// would report a working mesh as broken.
-			isCarrying := participant.Reachable && participant.State == "online"
-			if isCarrying {
-				carrying++
-			}
-			detail := participant.StatusText
-			if detail == "" {
-				detail = participant.State
-			}
-			if !isCarrying {
-				detail += " — not covered by this resolver"
-			}
-			p.Devices = append(p.Devices, device{
-				Alias:    participant.Alias,
-				Npub:     participant.Npub,
-				TunnelIP: strings.SplitN(participant.TunnelIP, "/", 2)[0],
-				Carrying: isCarrying,
-				Detail:   detail,
-				Role:     dnsRole(participant),
-			})
-		}
-		total := len(p.Devices)
-		p.Covered = carrying
-		p.FirstRun = total == 0
-		p.MeshSummary = fmt.Sprintf("%d/%d reachable", carrying, total)
-		switch {
-		case total == 0:
-			p.MeshSummary = "no other devices yet"
-			p.MeshState = "warn"
-		case carrying == total:
-			p.MeshState = "up"
-		default:
-			p.MeshState = "warn"
-		}
-		p.Tiles = append(p.Tiles, tile{Name: "Mesh devices", State: p.MeshState, Detail: p.MeshSummary})
-
-		p.AddReady = p.OwnNpub != "" && p.NetworkID != ""
-	}
-
-	p.DNS = buildDNSControl(p)
-	if tickErr == nil {
-		p.Alerts = buildAlerts(p, state, c.backups)
-	}
-
-	// Only offer links that actually go somewhere: a launch card for a service
-	// that is down is worse than no card, because the user blames themselves
-	// for the dead page.
-	// The docs container is opt-in (the docs profile in docker-compose.yml),
-	// for reading offline. Without it, the same guide is on GitHub.
 	if docsUp {
 		p.DocsURL = c.docsURL
+	}
+
+	p.Tiles = append(p.Tiles,
+		boolTile("Pi-hole", piholeUp, "answering", "not answering"),
+		boolTile("Internet lookups", lookupsUp, "resolving through Unbound", "failing"),
+	)
+
+	n, nodeErr := readNode(c.cfgDir)
+	if nodeErr != nil {
+		p.NodeError = nodeErr.Error()
+		p.Tiles = append(p.Tiles, tile{Name: "FIPS node", State: "down", Detail: "no key yet"})
 	} else {
-		p.DocsURL = onlineGuideURL
+		p.Npub, p.MeshAddr = n.Npub, n.Addr.String()
+		p.Tiles = append(p.Tiles, tile{Name: "FIPS node", State: "up", Detail: "key ready"})
 	}
-	if meshIP := strings.SplitN(state.TunnelIP, "/", 2)[0]; meshIP != "" && piholeUp {
-		p.PiholeURL = fmt.Sprintf("http://%s/admin", meshIP)
+	p.LinkAddr = net.JoinHostPort("this computer's address", c.udpPort)
+	if c.hostAddr != "" {
+		p.LinkAddr, p.LinkKnown = net.JoinHostPort(c.hostAddr, c.udpPort), true
 	}
-	if meshIP := strings.SplitN(state.TunnelIP, "/", 2)[0]; meshIP != "" && c.mesh {
-		p.MeshURL = "http://" + net.JoinHostPort(meshIP, strings.TrimPrefix(meshGateListen, ":"))
-		p.MeshPanelURL = "http://" + net.JoinHostPort(meshIP, strings.TrimPrefix(meshPanelGateListen, ":"))
+
+	l, listErr := readAllowList(c.cfgDir)
+	for _, e := range l.Entries {
+		p.Devices = append(p.Devices, deviceView{Npub: e.Npub, Short: shortNpub(e.Npub), Name: e.Name, Addr: e.Addr.String()})
 	}
+	p.Bad = l.Bad
+	devTile := tile{Name: "Devices allowed", State: "up", Detail: plural(len(p.Devices), "device")}
+	if len(p.Devices) == 0 {
+		devTile = tile{Name: "Devices allowed", State: "warn", Detail: "none yet"}
+	}
+	p.Tiles = append(p.Tiles, devTile)
+
+	p.Alerts = buildAlerts(p, listErr, listErr == nil && !nftInSync(c.cfgDir, l))
 	return p
 }
 
-func dnsRole(participant tickParticipant) string {
-	switch {
-	case participant.ServesDNS:
-		return "DNS box"
-	case participant.ServesDNSBackup:
-		return "backup DNS box"
+// buildAlerts: what the reader has to act on, said in plain words at the top.
+func buildAlerts(p page, listErr error, nftStale bool) []alert {
+	var out []alert
+	if !p.PiholeUp {
+		out = append(out, alert{Level: "down", Title: "Pi-hole isn't answering.",
+			Detail: "Devices can't look anything up through this server. Run scripts/healthcheck.sh on this computer to see why."})
+	} else if !p.LookupsUp {
+		out = append(out, alert{Level: "down", Title: "Pi-hole answers, but internet names don't resolve.",
+			Detail: "Unbound may be down or this computer may be offline. Run scripts/healthcheck.sh to see why."})
 	}
-	return ""
-}
-
-// newCheckName is a name nobody else will ever look up, so finding it in
-// Pi-hole's query log proves the device asked this box and not its old
-// resolver. It is fixed for the life of the process so the wizard page can
-// keep showing the same one across refreshes.
-func newCheckName() string {
-	var b [3]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "sovereign-check.test"
+	if listErr != nil {
+		out = append(out, alert{Level: "down", Title: "Can't read the allow list.", Detail: listErr.Error()})
 	}
-	return fmt.Sprintf("sovereign-check-%s.test", hex.EncodeToString(b[:]))
-}
-
-// activeNetwork is the network the daemon is running, which the panel names
-// at the top level of the tick. The DNS switch writes to it, so it must be
-// the one on screen, not whichever happens to be listed first. With several
-// networks and none matching (the top-level id blank or stale), there is no
-// right answer: matched is false and the switch refuses rather than guess.
-// The first network is still returned so the page has something to show.
-func activeNetwork(state tick) (tickNetwork, bool) {
-	for _, n := range state.Networks {
-		if n.NetworkID != "" && n.NetworkID == state.NetworkID {
-			return n, true
-		}
+	if nftStale {
+		out = append(out, alert{Level: "warn", Title: "The firewall doesn't match the allow list yet.",
+			Detail: "It catches up the next time a device is added or removed, or when the hub restarts."})
 	}
-	return state.Networks[0], len(state.Networks) == 1
-}
-
-// noFraming stops another site from framing a page and steering a click onto
-// one of its buttons. The tokens and origin checks cannot catch that: the
-// click really does come from this page.
-func noFraming(w http.ResponseWriter) {
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+	if len(p.Bad) > 0 {
+		out = append(out, alert{Level: "warn", Title: "Some lines in allow.list were skipped.",
+			Detail: "Those devices can't use DNS until the line is fixed. See the list below."})
+	}
+	return out
 }
 
 func boolTile(name string, ok bool, up, down string) tile {
@@ -696,22 +415,211 @@ func boolTile(name string, ok bool, up, down string) tile {
 	return tile{Name: name, State: "down", Detail: down}
 }
 
-func (c config) fetchTick(ctx context.Context) (tick, error) {
-	var state tick
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.panelAPI+"/api/tick", nil)
-	if err != nil {
-		return state, err
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
 	}
-	client := &http.Client{Timeout: probeTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return state, err
+	return fmt.Sprintf("%d %ss", n, word)
+}
+
+// --- adding and removing devices --------------------------------------------
+
+// checkForm is the guard on every route that changes something: POST only,
+// a name this server answers to, this page's own origin, and this process's
+// CSRF token, which a page on another site cannot read.
+func (c config) checkForm(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return false
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return state, fmt.Errorf("control panel returned %s", resp.Status)
+	if !c.hostAllowed(r.Host) || !sameOrigin(r) {
+		http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+		return false
 	}
-	return state, json.NewDecoder(resp.Body).Decode(&state)
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(r.PostForm.Get("csrf")), []byte(c.csrfToken)) != 1 {
+		http.Error(w, "this form has expired; reload the page and try again", http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// serveAdd: the first post shows what will be allowed and asks to confirm;
+// the second (confirm=yes) writes it.
+func (c config) serveAdd(tmpl *template.Template) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !c.checkForm(w, r) {
+			return
+		}
+		rawNpub := strings.TrimSpace(r.PostForm.Get("npub"))
+		name := cleanName(r.PostForm.Get("name"))
+		fail := func(status int, msg string) {
+			p := c.buildPage(r.Context())
+			c.viewer(&p, r)
+			p.Error, p.AddNpub, p.AddName = msg, rawNpub, name
+			render(w, tmpl, p, status)
+		}
+		npub, addr, err := meshAddr(rawNpub)
+		if err != nil {
+			fail(http.StatusBadRequest, "Not added. "+upperFirst(err.Error())+".")
+			return
+		}
+		if r.PostForm.Get("confirm") != "yes" {
+			p := c.buildPage(r.Context())
+			c.viewer(&p, r)
+			p.ConfirmAdd = &deviceView{Npub: npub, Short: shortNpub(npub), Name: name, Addr: addr.String()}
+			render(w, tmpl, p, http.StatusOK)
+			return
+		}
+		e, err := addDevice(c.cfgDir, npub, name)
+		switch {
+		case errors.Is(err, errAlreadyAllowed):
+			label := e.Name
+			if label == "" {
+				label = shortNpub(e.Npub)
+			}
+			fail(http.StatusConflict, "Nothing changed: that device is already allowed, as "+label+".")
+			return
+		case err != nil:
+			log.Printf("hub: adding %s: %v", npub, err)
+			fail(http.StatusInternalServerError, "Couldn't save the allow list: "+err.Error())
+			return
+		}
+		log.Printf("hub: allowed %s (%s) at %s", e.Npub, e.Name, e.Addr)
+		http.Redirect(w, r, "/?done=added#devices", http.StatusSeeOther)
+	}
+}
+
+func (c config) serveRemove(tmpl *template.Template) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !c.checkForm(w, r) {
+			return
+		}
+		fail := func(status int, msg string) {
+			p := c.buildPage(r.Context())
+			c.viewer(&p, r)
+			p.Error = msg
+			render(w, tmpl, p, status)
+		}
+		npub, _, err := meshAddr(r.PostForm.Get("npub"))
+		if err != nil {
+			fail(http.StatusBadRequest, "Nothing removed. "+upperFirst(err.Error())+".")
+			return
+		}
+		if r.PostForm.Get("confirm") != "yes" {
+			l, err := readAllowList(c.cfgDir)
+			e, ok := l.find(npub)
+			if err != nil || !ok {
+				fail(http.StatusNotFound, "Nothing removed: that device isn't on the allow list.")
+				return
+			}
+			p := c.buildPage(r.Context())
+			c.viewer(&p, r)
+			p.ConfirmRemove = &deviceView{Npub: e.Npub, Short: shortNpub(e.Npub), Name: e.Name, Addr: e.Addr.String()}
+			render(w, tmpl, p, http.StatusOK)
+			return
+		}
+		e, err := removeDevice(c.cfgDir, npub)
+		switch {
+		case errors.Is(err, errNotAllowed):
+			fail(http.StatusNotFound, "Nothing removed: that device isn't on the allow list.")
+			return
+		case err != nil:
+			log.Printf("hub: removing %s: %v", npub, err)
+			fail(http.StatusInternalServerError, "Couldn't save the allow list: "+err.Error())
+			return
+		}
+		log.Printf("hub: removed %s (%s) at %s", e.Npub, e.Name, e.Addr)
+		http.Redirect(w, r, "/?done=removed#devices", http.StatusSeeOther)
+	}
+}
+
+func upperFirst(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func render(w http.ResponseWriter, tmpl *template.Template, p page, status int) {
+	noFraming(w)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	if err := tmpl.Execute(w, p); err != nil {
+		log.Printf("hub: rendering page: %v", err)
+	}
+}
+
+// --- small helpers ------------------------------------------------------------
+
+func newCSRFToken() string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// No randomness means no way to tell our form from someone else's.
+		log.Fatalf("hub: generating CSRF token: %v", err)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// newCheckName is a name nobody else will ever look up, so finding it in
+// Pi-hole's query log proves a device asked this server. Fixed for the life
+// of the process so the page shows the same one across reloads.
+func newCheckName() string {
+	var b [3]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "fips-dns-check.test"
+	}
+	return "fips-dns-check-" + hex.EncodeToString(b[:]) + ".test"
+}
+
+// randomLookupName is a fresh name under a real domain on every probe, so no
+// cache along the way can answer it: an answer (even "no such name") proves
+// Pi-hole asked Unbound and Unbound reached the internet.
+func randomLookupName() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return "fips-dns-" + hex.EncodeToString(b[:]) + ".example.com."
+}
+
+// loopbackHost: a browser that reached the loopback-published hub
+// legitimately addressed it by a loopback name.
+func loopbackHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// sameOrigin trusts a missing Origin (curl, scripts on this computer) but
+// rejects one that names any other origin, including the opaque "null" a
+// sandboxed frame sends.
+func sameOrigin(r *http.Request) bool {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		return false
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	return strings.EqualFold(origin, "http://"+r.Host)
+}
+
+// noFraming stops another site from framing a page and steering a click onto
+// one of its buttons.
+func noFraming(w http.ResponseWriter) {
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 }
 
 func probeHTTP(ctx context.Context, url string) bool {
@@ -720,11 +628,8 @@ func probeHTTP(ctx context.Context, url string) bool {
 		return false
 	}
 	client := &http.Client{
-		Timeout: probeTimeout,
-		// A redirect to a login page still proves the service is serving.
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Timeout:       probeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -734,27 +639,27 @@ func probeHTTP(ctx context.Context, url string) bool {
 	return resp.StatusCode < 500
 }
 
-// probeDNS resolves a name through Unbound rather than just opening a socket:
-// a wedged resolver still accepts connections, and "port 53 is open" is not
-// the promise this stack makes.
-func probeDNS(ctx context.Context, addr string) bool {
+// probeDNSName asks addr for name. Any real answer counts, "no such name"
+// included: a wedged resolver times out or says SERVFAIL instead.
+func probeDNSName(ctx context.Context, addr, name string) bool {
 	resolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			dialer := net.Dialer{Timeout: probeTimeout}
-			return dialer.DialContext(ctx, "udp", addr)
+			d := net.Dialer{Timeout: probeTimeout}
+			return d.DialContext(ctx, "udp", addr)
 		},
 	}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	addrs, err := resolver.LookupHost(ctx, "example.com")
+	addrs, err := resolver.LookupHost(ctx, name)
 	if err != nil {
 		var dnsErr *net.DNSError
-		// A resolver that answers "no such host" is still resolving.
-		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			return true
-		}
-		return false
+		return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 	}
 	return len(addrs) > 0
+}
+
+// probeDNS is the forwarder's health check: example.com through addr.
+func probeDNS(ctx context.Context, addr string) bool {
+	return probeDNSName(ctx, addr, "example.com.")
 }

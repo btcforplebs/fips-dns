@@ -20,7 +20,7 @@ trap 'rm -rf "$work"' EXIT
 git clone -q --local "$repo" "$work/clone" || exit 1
 cd "$work/clone" || exit 1
 [[ -f scripts/release-assets.sh ]] || { echo "FAIL  scripts/release-assets.sh is missing"; exit 1; }
-export SOVEREIGN_DNS_RELEASE_DRY=1
+export FIPS_DNS_RELEASE_DRY=1
 # A stand-in origin whose main is the commit under test.
 git init -q --bare "$work/origin.git" && git -C "$work/origin.git" config receive.shallowUpdate true \
   && git remote set-url origin "$work/origin.git" \
@@ -59,7 +59,7 @@ git checkout -q scripts/install.sh.sha256
 printf '\nstale\n' >> README.md
 check "refuses an installer older than the tree" refuses scripts/release-assets.sh v9.9.9 "$work/out-o"
 git checkout -q README.md
-unset SOVEREIGN_DNS_RELEASE_DRY
+unset FIPS_DNS_RELEASE_DRY
 check "refuses when the tag does not exist" refuses scripts/release-assets.sh v9.9.9 "$work/out-n"
 git -c tag.gpgSign=false tag v9.9.8 HEAD || { echo 'FAIL  could not create the test tag'; exit 1; }
 git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -q --allow-empty -m "after the tag" --no-verify || { echo 'FAIL  could not make a later commit'; exit 1; }

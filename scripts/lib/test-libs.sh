@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Tests for scripts/lib/docker-ready.sh and scripts/lib/free-port.sh.
+# Tests for scripts/lib/docker-ready.sh.
 #
 #   bash scripts/lib/test-libs.sh
 #
 # Safe on a machine running the live stack: it never starts, stops or
-# restarts Docker and installs nothing. The install, start and port paths run
+# restarts Docker and installs nothing. The install and start paths run
 # for real with every download, privileged command and docker call replaced
 # by a stand-in that records what would have run; one docker_ready run is
 # under DR_DRY_RUN=1. The only real engine calls are read-only (docker info,
-# context inspect, compose version, container inspect) in the "live" section
+# context inspect, compose version) in the "live" section
 # at the end, which skips when no Docker answers. The login agent and Docker
 # Desktop settings are written only into a temp dir.
 # Runs on macOS and Linux; checks that need one of them say so and skip.
@@ -17,8 +17,6 @@ set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=docker-ready.sh
 source "$here/docker-ready.sh"
-# shellcheck source=free-port.sh
-source "$here/free-port.sh"
 
 pass=0 fail=0 skip=0
 ok() { pass=$((pass + 1)); printf 'ok    %s\n' "$1"; }
@@ -41,129 +39,6 @@ for c in uname grep awk sed cut id perl tail sw_vers defaults plutil sha256sum s
   p=$(command -v "$c" 2>/dev/null) && ln -s "$p" "$nodocker/$c"
 done
 printf '# %s %s, bash %s\n' "$(uname -s)" "$(uname -m)" "$BASH_VERSION"
-
-# ---------------------------------------------------------------- free-port
-
-# Hold a UDP port the way another program would (0.0.0.0 only, like the
-# Nostr VPN helper). Prints nothing; sets holder_pid.
-hold_udp() {
-  perl -MSocket=:all -e '
-    socket(my $s, PF_INET, SOCK_DGRAM, 0) or die;
-    bind($s, pack_sockaddr_in($ARGV[0], INADDR_ANY)) or die "bind: $!";
-    $| = 1; print "held\n"; sleep 120;
-  ' "$1" > "$tmp/held" 2>&1 &
-  holder_pid=$!
-  local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    grep -q held "$tmp/held" 2>/dev/null && return 0
-    sleep 0.2
-  done
-  return 1
-}
-
-newenv() { printf 'PIHOLE_PASSWORD=x\nTZ=UTC\n' > "$1"; }
-# docker stand-ins for `docker inspect sovereign-dns-nvpn`.
-# no_box behaves like an engine with no box container but with the
-# sovereign-dns-nvpn image compose leaves behind after `compose down`.
-no_box() {
-  if [[ "${1:-}" == container ]]; then
-    echo "Error response from daemon: No such container: sovereign-dns-nvpn" >&2
-  else
-    echo 'template: :1:13: executing "" at <.HostConfig.PortBindings>: map has no entry for key "HostConfig"' >&2
-  fi
-  return 1
-}
-box_on() { printf '{"51820/udp":[{"HostIp":"","HostPort":"%s"}]}\n' "$1"; }
-
-# A base port nobody uses, so the tests never depend on what this machine runs.
-base=$(fp_pick_free_udp_port 47000 200 2>/dev/null)
-check "fp_pick_free_udp_port finds a free port ($base)" test -n "$base"
-check "fp_udp_port_free: a free port is free" fp_udp_port_free "$base"
-
-if command -v perl >/dev/null 2>&1 && hold_udp "$base"; then
-  fp_udp_port_free "$base"; rc=$?
-  check "fp_udp_port_free: a held port is taken (rc=$rc)" test "$rc" = 1
-  got=$(fp_pick_free_udp_port "$base" 5 2>/dev/null)
-  check "fp_pick_free_udp_port skips the held port (got $got)" test "$got" = "$((base + 1))"
-  if [[ -r /proc/net/udp ]]; then
-    FP_PROBE=proc fp_udp_port_free "$base"; rc=$?
-    check "/proc probe: a held port is taken (rc=$rc)" test "$rc" = 1
-    FP_PROBE=proc fp_udp_port_free "$((base + 1))"; rc=$?
-    check "/proc probe: a free port is free (rc=$rc)" test "$rc" = 0
-  else
-    skp "/proc probe" "no /proc/net/udp on $os"
-  fi
-
-  # The Nostr VPN app holds 51820 (here: $base) and there is no box yet.
-  newenv "$tmp/a.env"
-  out=$(docker() { no_box "$@"; }; FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/a.env" 2> "$tmp/msg")
-  check "fresh install moves off a taken default (got $out)" test "$out" = "$((base + 1))"
-  check "  and says which port and why" grep -q "UDP $base is already in use" "$tmp/msg"
-  check "  and saves it in .env" grep -qx "NVPN_LISTEN_PORT=$((base + 1))" "$tmp/a.env"
-  sed 's/^/      | /' "$tmp/msg"
-
-  # The box already exists on $base (its own port is held, here by our
-  # holder) but Docker can't be read: probing would move it. Must refuse.
-  newenv "$tmp/b.env"
-  out=$(docker() { echo "permission denied while trying to connect to the docker API" >&2; return 1; }
-    FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/b.env" 2> "$tmp/msg"); rc=$?
-  check "box exists, Docker unreadable: returns 1 (rc=$rc)" test "$rc" = 1
-  check "  and prints no port (got '$out')" test -z "$out"
-  check "  and writes nothing to .env" not_in NVPN_LISTEN_PORT "$tmp/b.env"
-  sed 's/^/      | /' "$tmp/msg"
-  kill "$holder_pid" 2>/dev/null; wait "$holder_pid" 2>/dev/null; holder_pid=""
-else
-  skp "held-port checks" "no perl to hold a port"
-fi
-
-newenv "$tmp/c.env"
-out=$(docker() { no_box "$@"; }; FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/c.env" 2>/dev/null)
-check "fresh install keeps a free default (got $out)" test "$out" = "$base"
-check "  and saves it in .env" grep -qx "NVPN_LISTEN_PORT=$base" "$tmp/c.env"
-out=$(docker() { box_on 51821; }; FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/c.env" 2>/dev/null)
-check "  a later run keeps the saved port, whatever Docker says (got $out)" test "$out" = "$base"
-check "  and doesn't add a second line" test "$(grep -c NVPN_LISTEN_PORT "$tmp/c.env")" = 1
-
-newenv "$tmp/d.env"; printf 'NVPN_LISTEN_PORT=51999\n' >> "$tmp/d.env"
-out=$(nvpn_listen_port "$tmp/d.env" 2>/dev/null)
-check "keeps the port saved in .env (got $out)" test "$out" = 51999
-
-# An existing box (running or stopped: docker inspect sees both) without the
-# port in .env, i.e. every install from before this file existed.
-newenv "$tmp/e.env"
-out=$(docker() { box_on 51821; }; nvpn_listen_port "$tmp/e.env" 2>/dev/null)
-check "existing box keeps its port (got $out)" test "$out" = 51821
-check "  and saves it in .env" grep -qx "NVPN_LISTEN_PORT=51821" "$tmp/e.env"
-
-newenv "$tmp/f.env"
-out=$(docker() { echo "Cannot connect to the Docker daemon" >&2; return 1; }; nvpn_listen_port "$tmp/f.env" 2>/dev/null); rc=$?
-check "Docker not answering: returns 1 and prints no port (rc=$rc)" test "$rc" = 1 -a -z "$out"
-
-# Only the box's image is left (after `compose down`): that's a fresh install.
-newenv "$tmp/h.env"
-out=$(docker() { no_box "$@"; }; FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/h.env" 2>/dev/null); rc=$?
-check "only the box's image left: treated as no box (rc=$rc, got $out)" test "$rc" = 0 -a "$out" = "$base"
-
-# A box from before 81e8ee1 publishes no 51820/udp: it holds no host port.
-newenv "$tmp/i.env"
-out=$(docker() { echo '{}'; }; FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/i.env" 2>/dev/null); rc=$?
-check "box without a 51820/udp binding: probes as a fresh install (rc=$rc, got $out)" test "$rc" = 0 -a "$out" = "$base"
-newenv "$tmp/i2.env"
-out=$(docker() { echo null; }; FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/i2.env" 2>/dev/null); rc=$?
-check "box with no port bindings at all (null): probes as a fresh install (rc=$rc, got $out)" test "$rc" = 0 -a "$out" = "$base"
-
-# No docker command on PATH: can't tell whether a box exists, so don't probe.
-newenv "$tmp/j.env"
-out=$(unset -f docker; PATH=$nodocker; FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/j.env" 2>/dev/null); rc=$?
-check "no docker on PATH: returns 1 and prints no port (rc=$rc, got '$out')" test "$rc" = 1 -a -z "$out"
-check "  and writes nothing to .env" not_in NVPN_LISTEN_PORT "$tmp/j.env"
-
-(docker() { no_box "$@"; }; FP_DEFAULT_PORT=$base nvpn_listen_port "$tmp/missing.env" > /dev/null 2>&1); rc=$?
-check "no .env yet: returns 1 and doesn't create it (rc=$rc)" test "$rc" = 1 -a ! -e "$tmp/missing.env"
-
-printf 'TZ=UTC' > "$tmp/g.env" # no trailing newline
-docker() { box_on 51821; }; nvpn_listen_port "$tmp/g.env" > /dev/null 2>&1; unset -f docker
-check ".env without a final newline gets a separate line" test "$(sed -n 2p "$tmp/g.env")" = NVPN_LISTEN_PORT=51821
 
 # ------------------------------------------------------------- docker-ready
 
@@ -289,14 +164,6 @@ if dr_find_docker && dr_docker_answers; then
   check "docker_ready with Docker already running returns 0 (rc=$rc)" test "$rc" = 0
   check "  and did not try to start it" not_in STARTED "$tmp/live"
   sed 's/^/      | /' "$tmp/live"
-  # Read-only: what this machine's box would keep.
-  if docker inspect sovereign-dns-nvpn > /dev/null 2>&1; then
-    want=$(docker inspect sovereign-dns-nvpn --format '{{(index (index .HostConfig.PortBindings "51820/udp") 0).HostPort}}')
-    newenv "$tmp/live.env"
-    out=$(nvpn_listen_port "$tmp/live.env" 2> "$tmp/msg")
-    check "this machine's box keeps its port $want (got $out)" test "$out" = "$want"
-    sed 's/^/      | /' "$tmp/msg"
-  fi
 else
   skp "live engine checks" "no running Docker here"
 fi

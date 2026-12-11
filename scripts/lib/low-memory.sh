@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# A box with under 1 GB of memory: say so, and on Linux offer swap.
+# A server with under 1 GB of memory: say so, and on Linux offer swap.
 #
 # Sourced by install.sh; defines functions and does nothing on its own.
 #
@@ -9,11 +9,11 @@
 #
 # Why: a 512 MB VPS had the kernel's out-of-memory killer take the VPN daemon
 # (and fwupd, an update helper that serves no purpose on a server), and the
-# box stopped answering DNS. Swap does not make a small box fast; it gives the
+# server stopped answering DNS. Swap does not make a small server fast; it gives the
 # kernel somewhere to put idle pages instead of killing a process.
 #
 # LM_MEMINFO overrides /proc/meminfo, LM_SWAPFILE the swap file's path, and
-# LM_SWAP_MB its size (tests use all three). SOVEREIGN_DNS_SWAP=1 or 0 answers
+# LM_SWAP_MB its size (tests use all three). FIPS_DNS_SWAP=1 or 0 answers
 # the question without asking. With nobody at the terminal and no answer set,
 # it warns and changes nothing.
 
@@ -64,9 +64,9 @@ lm_low_memory_check() {
   [[ "$kb" =~ ^[0-9]+$ && "$kb" -gt 0 && "$kb" -lt "$LM_LOW_KB" ]] || return 0
   swap=$(lm_swap_kb)
   echo
-  echo "This computer has only about $((kb / 1024)) MB of memory. The box needs roughly 1 GB:"
+  echo "This computer has only about $((kb / 1024)) MB of memory. The server needs roughly 1 GB:"
   echo "with less, Linux can kill its VPN program when memory runs out, and DNS stops."
-  echo "(The box now restarts that program by itself, but a small computer still struggles.)"
+  echo "(The server now restarts that program by itself, but a small computer still struggles.)"
   if [[ "$(uname -s)" != Linux ]]; then
     echo "Give Docker Desktop more memory in its settings if you can."
     return 0
@@ -77,14 +77,14 @@ lm_low_memory_check() {
     echo "It already has swap ($((swap / 1024)) MB), so nothing to add."
     return 0
   fi
-  answer=${SOVEREIGN_DNS_SWAP:-}
+  answer=${FIPS_DNS_SWAP:-}
   if [[ -z "$answer" ]]; then
     if [[ -t 0 ]]; then
       printf 'Add a 1 GB swap file so it can cope? [Y/n] '
       read -r answer || answer=n
       case "$answer" in [Nn]*) answer=0 ;; *) answer=1 ;; esac
     else
-      echo "No swap is set up. Run again at a terminal to be offered it, or set SOVEREIGN_DNS_SWAP=1."
+      echo "No swap is set up. Run again at a terminal to be offered it, or set FIPS_DNS_SWAP=1."
       return 0
     fi
   fi

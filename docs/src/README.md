@@ -1,41 +1,38 @@
-# Sovereign DNS
+# FIPS DNS
 
-Self-hosted, ad-filtered, DNSSEC-validated DNS for **every device on your
-NostrVPN mesh** — one `docker compose up`, one admin command, zero
-per-device configuration, zero third-party control plane.
+Self-hosted, ad-filtered, DNSSEC-validated DNS for **your devices on the
+FIPS mesh**: one installer, one allow list, no third-party control plane.
 
 ## The problem this solves
 
 Every time a device looks up a website, that lookup ("what's the address
 for example.com?") normally goes to your ISP, or to Google/Cloudflare if
 you've set a custom DNS. Whoever answers that lookup sees every site you
-visit — a browsing history sitting with a third party.
+visit: a browsing history sitting with a third party.
 
-Sovereign DNS answers those lookups yourself, filters out ads/trackers on
-the way, and does it automatically for every device you own — home wifi,
-cell data, a hotel — without touching each device's settings by hand.
+FIPS DNS answers those lookups yourself, on a computer you control (the
+**DNS server**), and filters out ads and trackers on the way. Your devices
+reach it over FIPS, an encrypted mesh where every device is known by its own
+key, and the server only answers the devices on its allow list.
 
 ## How a lookup travels
 
 ```
-your device → NostrVPN (tunnel) → Pi-hole (filter) → Unbound (answer)
+your device (FIPS app) → FIPS (encrypted, UDP) → Pi-hole (filter) → Unbound (answer)
 ```
 
 | Layer | Component | Role |
 |---|---|---|
-| 1 | **Unbound** | Recursive resolver — asks the internet's root servers directly, never Google/Cloudflare. Validates DNSSEC. |
-| 2 | **Pi-hole** | Filtering + visibility. Blocks ad/tracker domains before they're looked up. Upstream = Unbound only. |
-| 3 | **NostrVPN** | Transport + propagation. The mesh tunnel connecting devices, plus a signed roster setting that tells every device "send DNS here" automatically. |
-| 4 | **Setup wizard** | Guided localhost onboarding for non-technical users (post-gate, not yet built). |
+| 1 | **Unbound** | Recursive resolver: asks the internet's root servers directly, never Google/Cloudflare. Validates DNSSEC. |
+| 2 | **Pi-hole** | Filtering and visibility. Blocks ad/tracker domains before they're looked up. Upstream = Unbound only. |
+| 3 | **FIPS** | Transport and access control. The encrypted link from each device to the server, plus a default-deny firewall that lets only allowed devices ask for DNS. |
+| 4 | **Dashboard and allow list** | The hub at `http://localhost:8080` and the terminal setup: this server's ID, how devices link, and which devices may use it. |
 
-**Why "sovereign"?** Every piece here is something *you* run and control.
-No third party sits in the loop deciding your DNS, seeing your lookups, or
-holding a kill switch over the whole thing.
-
-**"Fail closed"** — if the stack goes down, devices' lookups fail rather
-than silently falling back to whatever DNS is available. You'll notice
-immediately instead of silently losing protection; flip the override off
-from your admin device to restore local DNS instantly.
+**"Fail closed":** if the server is down or out of reach, a device pointed at
+it fails its lookups rather than silently falling back to whatever DNS is
+around. You notice immediately instead of silently losing protection. Turning
+off the DNS override in that device's FIPS app restores its normal DNS
+straight away.
 
 New here? Start with [Before you install](before-you-install.md), then
 [Where to run it](where-to-run.md). See [Quickstart](quickstart.md) to get

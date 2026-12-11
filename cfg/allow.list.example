@@ -1,0 +1,7 @@
+# Devices that may ask this server for DNS over the FIPS mesh, one per line:
+#   <npub> <name>
+# The hub keeps the real list in cfg/allow.list (gitignored); add devices with
+# `scripts/allow.sh add <npub> <name>` or on the dashboard. These two keys are
+# random examples that belong to nobody.
+npub1g20nrlazed5fjw6wr8mm6z95vfqv0vhr24007h07jgfauclkh4kqhu08up example-phone
+npub1mgz98pm7ge36j2mnsmhz9k29nru8erklan4uz9ywzrwdanvuyfmsksp3yy example-laptop

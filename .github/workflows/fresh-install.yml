@@ -1,10 +1,10 @@
-# A real fresh install of two boxes, driven at the terminal the way a person
-# would (scripts/test-terminal-setup): box A is a first box and adds a phone
-# and box B; box B joins A. Each runs install.sh from scratch inside its own
-# Docker engine, and both must end by answering DNS, checked by the installer
-# itself and across the mesh. The only test that runs install.sh end to end.
-# Needs the internet (images, public FIPS seeds), so it runs on pull requests
-# that touch what an install runs, and by hand.
+# A real fresh install, the way a person runs it: install.sh from scratch on a
+# clean runner, password piped in, no terminal (so the device setup is
+# skipped), everything built from source. It must end with the installer's own
+# "answers DNS" check passing, then the full healthcheck, and a throwaway FIPS
+# device that is refused until it is on the allow list. The only test that runs
+# install.sh end to end. Needs the internet (images, crates, root servers), so
+# it runs on pull requests that touch what an install runs, and by hand.
 name: fresh install
 
 on:
@@ -12,8 +12,9 @@ on:
     paths:
       - scripts/**
       - hub/**
-      - nvpn/**
+      - fips/**
       - unbound/**
+      - cfg/**
       - docker-compose.yml
       - docker-compose.prebuilt.yml
       - .github/workflows/fresh-install.yml
@@ -23,28 +24,44 @@ permissions:
   contents: read
 
 jobs:
-  two-boxes:
+  from-source:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: expect
-        run: sudo apt-get update -q && sudo apt-get install -y -q expect
       - name: install.sh matches the tree
         run: scripts/make-installer.sh --check
       - name: Low-memory swap offer (no Docker, fake meminfo)
         run: bash scripts/test-low-memory.sh
-      - name: Low-memory swap offer (no Docker, fake meminfo)
-        run: bash scripts/test-low-memory.sh
-      - name: Two fresh boxes, set up at the terminal, both answer DNS
-        run: bash scripts/test-terminal-setup/run.sh "$PWD/scripts/install.sh"
-      - name: Session log
-        if: always()
-        run: cat scripts/test-terminal-setup/work/session.log || true
+      - name: Fresh install from source, answers DNS
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/home" && cp scripts/install.sh "$RUNNER_TEMP/home/"
+          cd "$RUNNER_TEMP/home"
+          printf 'ci-pihole-password\n' | FIPS_DNS_BUILD_FROM_SOURCE=1 FIPS_DNS_HUB_LAN=0 bash install.sh 2>&1 | tee install.log
+          grep -q 'This server answers DNS on the FIPS mesh' install.log
+      - name: Healthcheck, restarts, allow list, a real FIPS device
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/home/fips-dns"
+          bash scripts/healthcheck.sh --disruptive
+          bash scripts/test-restart-recovery.sh
+          bash scripts/test-mesh-e2e.sh
+      - name: Uninstall leaves nothing behind
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/home"
+          bash fips-dns/scripts/uninstall.sh --yes
+          test ! -e fips-dns
+          ! docker ps -a --format '{{.Names}}' | grep -q '^fips-dns'
+          ! docker volume ls --format '{{.Name}}' | grep -q '^fips-dns'
+      - name: Logs
+        if: failure()
+        run: cd "$RUNNER_TEMP/home/fips-dns" 2>/dev/null && docker compose logs --tail 80 || true
 
-  # The installer on a Linux box without Docker: it asks, installs Docker the
+  # The installer on a Linux computer without Docker: it asks, installs Docker the
   # official way for the distro, and carries on (scripts/test-docker-install.sh).
   # debian:12 on arm64 stands in for 64-bit Raspberry Pi OS.
   docker-on-linux:

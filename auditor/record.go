@@ -21,7 +21,7 @@ type CheckRecord struct {
 	Decoy    bool      `json:"decoy"`
 	QType    string    `json:"qtype"`
 	Verdict  Verdict   `json:"verdict"`
-	Box      *Answer   `json:"box,omitempty"`
+	Server   *Answer   `json:"server,omitempty"`
 	Public   *Answer   `json:"public,omitempty"`
 	Route    Route     `json:"route"`
 }
@@ -96,7 +96,7 @@ func (r *Recorder) Record(c CheckRecord) {
 		}
 	} else {
 		c.NameHash, c.Name = r.Hash(c.Name), ""
-		c.Box, c.Public = nil, nil
+		c.Server, c.Public = nil, nil
 	}
 	if r.log != nil {
 		b, _ := json.Marshal(c)

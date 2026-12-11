@@ -22,7 +22,6 @@ func lanConfig(t *testing.T) config {
 		t.Fatal(err)
 	}
 	cfg.auth = a
-	cfg.lanPanelPort = lanPanelPort(a)
 	return cfg
 }
 
@@ -96,8 +95,8 @@ func TestEverythingNeedsSignIn(t *testing.T) {
 	}
 	cfg := lanConfig(t)
 	h = newMux(cfg)
-	for _, path := range []string{"/dns", "/devices/add"} {
-		rec := serve(h, req(http.MethodPost, path, "192.168.4.30", url.Values{"csrf": {cfg.csrfToken}, "override": {"off"}, "confirm": {"yes"}}))
+	for _, path := range []string{"/devices/add", "/devices/remove"} {
+		rec := serve(h, req(http.MethodPost, path, "192.168.4.30", url.Values{"csrf": {cfg.csrfToken}, "npub": {testNpub(t, 1)}, "confirm": {"yes"}}))
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("POST %s signed out, with a valid CSRF token: status %d, want 401", path, rec.Code)
 		}
@@ -114,17 +113,13 @@ func TestSignInThenDashboard(t *testing.T) {
 		t.Fatalf("dashboard after sign in: status %d", rec.Code)
 	}
 	body := rec.Body.String()
-	// Seen from another computer, the control panel's loopback link would open
-	// the reader's own computer. It goes to the hub's panel port instead, under
-	// the name the reader used (lanpanel.go).
-	if strings.Contains(body, `href="http://localhost:8082"`) {
-		t.Error("remote dashboard links to localhost:8082, which opens the reader's own computer")
+	// Seen from another computer, Pi-hole's loopback link would open the
+	// reader's own computer, so the page says where it opens instead.
+	if strings.Contains(body, `href="http://localhost:8053/admin"`) {
+		t.Error("remote dashboard links Pi-hole at localhost, which opens the reader's own computer")
 	}
-	if !strings.Contains(body, `href="http://192.168.4.20:8083"`) {
-		t.Error("remote dashboard does not link the control panel at the box's panel port")
-	}
-	if strings.Contains(body, "Opens only on the box itself") {
-		t.Error("remote dashboard still calls the control panel box-only")
+	if !strings.Contains(body, "Opens only on this server itself") {
+		t.Error("remote dashboard doesn't say where Pi-hole opens")
 	}
 	if !strings.Contains(body, `action="/logout"`) {
 		t.Error("no sign-out button")
@@ -147,11 +142,11 @@ func TestSignedInChangeFromLAN(t *testing.T) {
 	cfg := lanConfig(t)
 	h := newMux(cfg)
 	c := signIn(t, h)
-	r := req(http.MethodPost, "/dns", "192.168.4.30", url.Values{"csrf": {cfg.csrfToken}, "override": {"off"}, "confirm": {"yes"}})
+	r := req(http.MethodPost, "/devices/add", "192.168.4.30", url.Values{"csrf": {cfg.csrfToken}, "npub": {testNpub(t, 1)}, "confirm": {"yes"}})
 	r.AddCookie(c)
 	rec := serve(h, r)
-	if rec.Code == http.StatusForbidden || rec.Code == http.StatusUnauthorized {
-		t.Fatalf("signed-in POST /dns from the LAN: status %d (%s)", rec.Code, strings.TrimSpace(rec.Body.String()))
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("signed-in POST /devices/add from the LAN: status %d (%s)", rec.Code, strings.TrimSpace(rec.Body.String()))
 	}
 }
 
@@ -159,7 +154,7 @@ func TestSignedInChangeFromLAN(t *testing.T) {
 // a rebinding page and is refused.
 func TestNoLoginStillRefusesLANHost(t *testing.T) {
 	cfg := deadConfig(t)
-	r := req(http.MethodPost, "/dns", "127.0.0.1", url.Values{"csrf": {cfg.csrfToken}, "override": {"off"}, "confirm": {"yes"}})
+	r := req(http.MethodPost, "/devices/add", "127.0.0.1", url.Values{"csrf": {cfg.csrfToken}, "npub": {testNpub(t, 1)}, "confirm": {"yes"}})
 	if rec := serve(newMux(cfg), r); rec.Code != http.StatusForbidden {
 		t.Fatalf("no login, LAN Host: status %d, want 403", rec.Code)
 	}
@@ -172,7 +167,7 @@ func TestOnlyHomeNetworkServed(t *testing.T) {
 			t.Errorf("GET /login from %s: status %d, want 403", from, rec.Code)
 		}
 	}
-	for _, from := range []string{"192.168.4.30", "10.0.0.8", "172.28.53.1", "127.0.0.1", "fe80::1", "::ffff:192.168.4.30"} {
+	for _, from := range []string{"192.168.4.30", "10.0.0.8", "10.232.53.1", "127.0.0.1", "fe80::1", "::ffff:192.168.4.30"} {
 		if rec := serve(h, req(http.MethodGet, "/login", from, nil)); rec.Code != http.StatusOK {
 			t.Errorf("GET /login from %s: status %d, want 200", from, rec.Code)
 		}
@@ -256,7 +251,7 @@ func TestFailureTableIsBounded(t *testing.T) {
 func TestUnlockedHubReadsNeedLoopbackHost(t *testing.T) {
 	cfg := deadConfig(t)
 	h := newMux(cfg)
-	for _, path := range []string{"/api/status", "/dashboard", "/", "/setup"} {
+	for _, path := range []string{"/api/status", "/dashboard", "/"} {
 		for host, want := range map[string]bool{"localhost:8080": true, "127.0.0.1:8080": true, "evil.example:8080": false, "192.168.4.20:8080": false} {
 			r := httptest.NewRequest(http.MethodGet, path, nil)
 			r.Host = host

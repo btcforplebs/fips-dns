@@ -12,7 +12,7 @@
 #     is its hash, and the pins pass (make-installer.sh --check).
 # Writes install.sh, install.sh.sha256 and notes.md (the hash and the check a
 # user runs) to <out-dir>, then verifies the pair the way a user will.
-# SOVEREIGN_DNS_RELEASE_DRY=1 skips the tag and main tests, for the
+# FIPS_DNS_RELEASE_DRY=1 skips the tag and main tests, for the
 # test and for a look before tagging.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -24,7 +24,7 @@ out=${2:-}
 [[ -n "$out" ]] || die "usage: release-assets.sh vX.Y.Z <out-dir>"
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "'$tag' is not a release tag (vX.Y.Z)"
 
-if [[ "${SOVEREIGN_DNS_RELEASE_DRY:-}" != "1" ]]; then
+if [[ "${FIPS_DNS_RELEASE_DRY:-}" != "1" ]]; then
   git rev-parse -q --verify "refs/tags/$tag^{commit}" >/dev/null \
     || die "tag $tag does not exist"
   [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$(git rev-parse HEAD)" ]] \
@@ -47,12 +47,12 @@ cp scripts/install.sh scripts/install.sh.sha256 "$out/"
   || die "the published pair does not verify"
 
 hash=$(cut -d' ' -f1 "$out/install.sh.sha256")
-base="https://github.com/btcforplebs/sovereign-dns/releases/download/$tag"
+base="https://github.com/btcforplebs/fips-dns/releases/download/$tag"
 # The same line README.md carries with vX.Y.Z in place of the tag
 # (scripts/test-release-assets.sh holds the two together).
 verify="rm -f install.sh install.sh.sha256 && curl -fsSLO $base/install.sh && curl -fsSLO $base/install.sh.sha256 && shasum -a 256 -c install.sh.sha256 && bash install.sh"
 cat > "$out/notes.md" <<N
-Sovereign DNS $tag
+FIPS DNS $tag
 
 SHA-256 of install.sh:
 
@@ -65,6 +65,6 @@ $verify
 \`\`\`
 
 The two files here are signed by this repository's release workflow:
-\`gh attestation verify install.sh --repo btcforplebs/sovereign-dns\`
+\`gh attestation verify install.sh --repo btcforplebs/fips-dns\`
 N
 echo "release-assets: $tag ready in $out (sha256 $hash)" >&2

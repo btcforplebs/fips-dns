@@ -127,7 +127,7 @@ func TestSampling(t *testing.T) {
 	if a.QueueLen() != 2 {
 		t.Fatal("DNSSEC-secure name must be skipped")
 	}
-	for _, n := range []string{"printer.local", "router.lan", "1.0.168.192.in-addr.arpa", "box.fips", "localhost"} {
+	for _, n := range []string{"printer.local", "router.lan", "1.0.168.192.in-addr.arpa", "nas.fips", "localhost"} {
 		a.Intake(n)
 	}
 	if a.QueueLen() != 2 {
