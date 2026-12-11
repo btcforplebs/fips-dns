@@ -83,7 +83,7 @@ old_tree() {
   printf 'old\n' >"$tmp/srv/fips-dns/README.md"
   chmod a-w "$tmp/srv/fips-dns/README.md"
 }
-install_into_old_tree() {
+install_into_tree() {
   (cd "$tmp/srv" && PATH="$tmp/bin:$PATH" FIPS_DNS_EXTRACT_ONLY=1 bash "$1" </dev/null) >"$tmp/out" 2>&1
 }
 says_how_to_fix() { grep -q 'belong to another user' "$tmp/out" && grep -q 'fips-dns/README.md' "$tmp/out" && grep -q "sudo chown -R \"$(id -un)\" fips-dns" "$tmp/out"; }
