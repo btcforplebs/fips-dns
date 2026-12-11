@@ -49,7 +49,7 @@ check "installer with FIPS_DNS_HUB_LAN=1 exits 0" test "$st" = 0
 check "  ...and still starts the stack" ran "compose up -d --build"
 check "  ...writes HUB_BIND=0.0.0.0" env_has "$tmp/a" "HUB_BIND=0.0.0.0"
 check "  ...writes the password single-quoted, \$ and all" env_has "$tmp/a" "HUB_PASSWORD='hub pass \$HOME'"
-check "  ...keeps .env at 0600" test "$(stat -f %Lp "$tmp/a/fips-dns/.env" 2>/dev/null || stat -c %a "$tmp/a/fips-dns/.env")" = 600
+check "  ...keeps .env at 0600" test "$(stat -c %a "$tmp/a/fips-dns/.env" 2>/dev/null || stat -f %Lp "$tmp/a/fips-dns/.env")" = 600
 check "  ...prints the home-network address" grep -q "sign in with the dashboard password" "$tmp/a.out"
 
 fresh b

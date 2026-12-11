@@ -92,10 +92,20 @@ head_ "Containers"
 # still "running". A container that is down skips the behavioural checks
 # below; one that is up but not healthy fails here and the checks below still
 # run, to say why.
+# A container that has not run its first health check yet ("starting", as
+# right after an install or a restart) gets up to HEALTH_WAIT seconds
+# (default 120) before it counts.
 DOWN=0
+HEALTH_WAIT=${HEALTH_WAIT:-120}
+[[ "$HEALTH_WAIT" =~ ^[0-9]+$ ]] || HEALTH_WAIT=120
+wait_until=$((SECONDS + HEALTH_WAIT))
 for c in "$NETNS" "$FIPS" "$UNBOUND" "$PIHOLE" "$HUB"; do
-  read -r state health < <(docker inspect -f \
-    '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null)
+  while :; do
+    read -r state health < <(docker inspect -f \
+      '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null)
+    [[ "${state:-}" == running && "$health" == starting && $SECONDS -lt $wait_until ]] || break
+    sleep 3
+  done
   if [[ "${state:-}" != "running" ]]; then
     bad "$c is not running" "state: ${state:-not found}. Try: docker compose up -d"
     DOWN=$((DOWN + 1))
