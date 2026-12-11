@@ -60,7 +60,7 @@ docker restart "$NETNS" >/dev/null
 # Each joiner notices on its next healthcheck (15-30 s) and is restarted.
 pihole_blocks "after restarting the namespace owner" 60
 same_ns "after restarting the namespace owner"
-if table | grep -q 'counter packets'; then ok "firewall table reloaded with the new owner"; else bad "no firewall table after the owner restart"; fi
+if grep -q 'counter packets' <<<"$(table)"; then ok "firewall table reloaded with the new owner"; else bad "no firewall table after the owner restart"; fi
 
 # A device key made up for this test (32 random bytes); the hub prints its
 # mesh address.
@@ -71,11 +71,11 @@ else
   bash scripts/allow.sh add "$npub" ci-test-device >/dev/null || bad "allow.sh add failed"
   addr=$(bash scripts/allow.sh list | awk -v n="$npub" '$1 == n { print $2 }')
   seen=0
-  for _ in $(seq 1 10); do table | grep -qF "$addr" && { seen=1; break; }; sleep 1; done
+  for _ in $(seq 1 10); do grep -qF "$addr" <<<"$(table)" && { seen=1; break; }; sleep 1; done
   [[ "$seen" == 1 && -n "$addr" ]] && ok "an added device ($addr) is in the loaded table within 10 s" || bad "added device '$addr' never reached the loaded table"
   bash scripts/allow.sh remove "$npub" >/dev/null || bad "allow.sh remove failed"
   gone=0
-  for _ in $(seq 1 10); do table | grep -qF "$addr" || { gone=1; break; }; sleep 1; done
+  for _ in $(seq 1 10); do grep -qF "$addr" <<<"$(table)" || { gone=1; break; }; sleep 1; done
   [[ "$gone" == 1 ]] && ok "a removed device is gone from the loaded table within 10 s" || bad "removed device '$addr' is still in the loaded table"
 fi
 
