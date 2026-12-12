@@ -6,13 +6,15 @@ package main
 //
 //	<npub> <name...>
 //
-// with # comments and blank lines ignored. Every change made through the hub
-// (dashboard, `hub allow`, `hub setup`) rewrites it and then regenerates
-// /cfg/fips/fips.d/dns-allow.nft, which the netns container reloads within a
-// couple of seconds. That file lets each listed device's mesh address (one
-// /128 each) reach port 53; FIPS's own default-deny drops every other DNS
-// packet on the mesh. An empty list writes a file with comments only (an
-// empty nft set is not valid), so nobody gets DNS.
+// with # comments and blank lines ignored. A line may also start with a mesh
+// address (fd...) instead of an npub, for a device whose key isn't known;
+// the hub counts those as allowed but can only show and change npub lines.
+// Every change made through the hub (dashboard, `hub allow`, `hub setup`)
+// rewrites the list and nothing else. The netns container
+// (fips/allow-apply.sh) turns it into /cfg/fips/fips.d/dns-allow.nft within
+// a couple of seconds, the same file `fips-dns allow` feeds. That file lets
+// each listed device's mesh address (one /128 each) reach port 53; FIPS's own
+// default-deny drops every other DNS packet on the mesh.
 //
 // Edits keep the rest of the file as it was: comments, order and lines the
 // hub can't read are left alone, so a hand-edited list survives. Lines the
@@ -22,11 +24,12 @@ package main
 // netns container never loads half a file.
 
 import (
-	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math/big"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -60,9 +63,10 @@ type badLine struct {
 }
 
 type allowList struct {
-	Entries []allowEntry
-	Bad     []badLine
-	lines   []string // the file as read, for edits that keep the rest
+	Entries  []allowEntry
+	AddrOnly []netip.Addr // lines that name a mesh address, not an npub
+	Bad      []badLine
+	lines    []string // the file as read, for edits that keep the rest
 }
 
 func allowPath(cfgDir string) string { return filepath.Join(cfgDir, allowListName) }
@@ -97,6 +101,10 @@ func parseAllowList(data []byte) allowList {
 			continue
 		}
 		fields := strings.Fields(s)
+		if a, err := netip.ParseAddr(strings.ToLower(fields[0])); err == nil && strings.HasPrefix(strings.ToLower(fields[0]), "fd") && a.Is6() {
+			l.AddrOnly = append(l.AddrOnly, a)
+			continue
+		}
 		npub, addr, err := meshAddr(fields[0])
 		if err != nil {
 			l.Bad = append(l.Bad, badLine{Line: i + 1, Text: s, Why: err.Error()})
@@ -151,9 +159,9 @@ var (
 
 const allowListHeader = "# fips-dns allow list: devices that may use this server for DNS.\n" +
 	"# One per line: <npub> <name>. Lines starting with # are ignored.\n" +
-	"# Change it with the dashboard or scripts/allow.sh so the firewall follows.\n"
+	"# Change it with the dashboard or fips-dns allow/remove; the firewall follows.\n"
 
-// addDevice puts a device on the list and rewrites the firewall file. It
+// addDevice puts a device on the list. It
 // returns the entry as stored. Adding a device that is already there changes
 // nothing and returns errAlreadyAllowed with the existing entry.
 func addDevice(cfgDir, npub, name string) (allowEntry, error) {
@@ -182,7 +190,7 @@ func addDevice(cfgDir, npub, name string) (allowEntry, error) {
 	return added, err
 }
 
-// removeDevice takes a device off the list and rewrites the firewall file.
+// removeDevice takes a device off the list.
 func removeDevice(cfgDir, npub string) (allowEntry, error) {
 	npub, _, err := meshAddr(npub)
 	if err != nil {
@@ -201,9 +209,8 @@ func removeDevice(cfgDir, npub string) (allowEntry, error) {
 	return removed, err
 }
 
-// editAllowList reads the list, applies change, and writes the list and the
-// firewall file, all under the locks. When change returns an error nothing
-// is written.
+// editAllowList reads the list, applies change, and writes the list, under
+// the locks. When change returns an error nothing is written.
 func editAllowList(cfgDir string, change func(*allowList) error) error {
 	allowMu.Lock()
 	defer allowMu.Unlock()
@@ -217,90 +224,42 @@ func editAllowList(cfgDir string, change func(*allowList) error) error {
 	if err := change(&l); err != nil {
 		return err
 	}
-	data := l.bytes()
-	if err := writeAtomic(allowPath(cfgDir), data); err != nil {
-		return err
-	}
-	return writeNFT(cfgDir, parseAllowList(data))
+	return writeAtomic(allowPath(cfgDir), l.bytes())
 }
 
-// syncNFT rewrites the firewall file from the list as it is now, so a list
-// edited by hand takes effect when the hub starts. It reports whether the
-// file changed.
-func syncNFT(cfgDir string) (bool, error) {
-	allowMu.Lock()
-	defer allowMu.Unlock()
-	unlock := lockDir(cfgDir)
-	defer unlock()
-	l, err := readAllowList(cfgDir)
-	if err != nil {
-		return false, err
-	}
-	want := renderNFT(l)
-	if have, err := os.ReadFile(nftPath(cfgDir)); err == nil && bytes.Equal(have, want) {
-		return false, nil
-	}
-	return true, writeNFT(cfgDir, l)
-}
-
-// nftInSync reports whether the firewall file matches the list.
+// nftInSync reports whether the firewall file the netns container wrote
+// lets in exactly the addresses on the list. No file and an empty list agree:
+// nobody gets DNS either way.
 func nftInSync(cfgDir string, l allowList) bool {
-	have, err := os.ReadFile(nftPath(cfgDir))
-	return err == nil && bytes.Equal(have, renderNFT(l))
-}
-
-func writeNFT(cfgDir string, l allowList) error {
-	p := nftPath(cfgDir)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	return writeAtomic(p, renderNFT(l))
-}
-
-// nftComment keeps a device name safe inside an nft comment: printable ASCII
-// only, on one line.
-func nftComment(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r > 0x7e {
-			return '?'
-		}
-		return r
-	}, s)
-}
-
-// renderNFT is the dns-allow.nft that fips.nft includes.
-func renderNFT(l allowList) []byte {
-	var b bytes.Buffer
-	b.WriteString("# GENERATED by the fips-dns hub from cfg/allow.list. Do not edit: change\n")
-	b.WriteString("# the allow list (dashboard or scripts/allow.sh) and this file follows.\n")
-	b.WriteString("# Mesh nodes listed here may ask Pi-hole for DNS (port 53 only). One /128\n")
-	b.WriteString("# per device; address = fd + first 15 bytes of sha256(x-only pubkey).\n")
-	if len(l.Entries) == 0 {
-		b.WriteString("# No devices are allowed yet, so fips.nft's default-deny drops all DNS\n")
-		b.WriteString("# from the mesh.\n")
-		return b.Bytes()
-	}
-	addrs := make([]string, 0, len(l.Entries))
+	want := map[netip.Addr]bool{}
 	for _, e := range l.Entries {
-		name := e.Name
-		if name == "" {
-			name = "(no name)"
+		want[e.Addr] = true
+	}
+	for _, a := range l.AddrOnly {
+		want[a] = true
+	}
+	have, err := os.ReadFile(nftPath(cfgDir))
+	if errors.Is(err, os.ErrNotExist) {
+		return len(want) == 0
+	}
+	if err != nil {
+		return false
+	}
+	got := map[netip.Addr]bool{}
+	for _, line := range strings.Split(string(have), "\n") {
+		rest, ok := strings.CutPrefix(line, "define fips_dns_clients = {")
+		if !ok {
+			continue
 		}
-		fmt.Fprintf(&b, "#   %s  %s (%s)\n", e.Addr, nftComment(name), shortNpubASCII(e.Npub))
-		addrs = append(addrs, e.Addr.String())
+		for _, f := range strings.Split(strings.TrimSuffix(strings.TrimSpace(rest), "}"), ",") {
+			a, err := netip.ParseAddr(strings.TrimSpace(f))
+			if err != nil {
+				return false
+			}
+			got[a] = true
+		}
 	}
-	b.WriteString("# Everything else on fips0 is dropped by fips.nft's default-deny.\n")
-	fmt.Fprintf(&b, "define fips_dns_clients = { %s }\n", strings.Join(addrs, ", "))
-	b.WriteString("ip6 saddr $fips_dns_clients udp dport 53 accept\n")
-	b.WriteString("ip6 saddr $fips_dns_clients tcp dport 53 accept\n")
-	return b.Bytes()
-}
-
-func shortNpubASCII(npub string) string {
-	if len(npub) <= 20 {
-		return npub
-	}
-	return npub[:10] + "..." + npub[len(npub)-5:]
+	return maps.Equal(got, want)
 }
 
 // writeAtomic replaces path with data: a temp file in the same folder,
@@ -391,10 +350,18 @@ func runAllow(args []string, cfgDir string, out, errOut io.Writer) int {
 		if len(args) != 1 {
 			return usage()
 		}
+		// Half of all 32-byte strings are not the x of a secp256k1 point,
+		// and FIPS (fipsctl address, the daemon) refuses those, so draw
+		// again until it is one.
 		var k [32]byte
-		if _, err := rand.Read(k[:]); err != nil {
-			fmt.Fprintln(errOut, err)
-			return 1
+		for {
+			if _, err := rand.Read(k[:]); err != nil {
+				fmt.Fprintln(errOut, err)
+				return 1
+			}
+			if onCurve(k) {
+				break
+			}
 		}
 		fmt.Fprintln(out, encodeNpub(k))
 		return 0
@@ -417,6 +384,26 @@ func runAllow(args []string, cfgDir string, out, errOut io.Writer) int {
 		return 0
 	}
 	return usage()
+}
+
+// secp256k1's field prime, p = 2^256 - 2^32 - 977.
+var curveP, _ = new(big.Int).SetString("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f", 16)
+
+// onCurve reports whether x is the x coordinate of a secp256k1 point, the
+// check FIPS makes on every key: x < p and x^3 + 7 is a square mod p
+// (Euler's criterion).
+func onCurve(x [32]byte) bool {
+	xi := new(big.Int).SetBytes(x[:])
+	if xi.Cmp(curveP) >= 0 {
+		return false
+	}
+	y2 := new(big.Int).Exp(xi, big.NewInt(3), curveP)
+	y2.Add(y2, big.NewInt(7)).Mod(y2, curveP)
+	if y2.Sign() == 0 {
+		return true
+	}
+	e := new(big.Int).Rsh(new(big.Int).Sub(curveP, big.NewInt(1)), 1)
+	return new(big.Int).Exp(y2, e, curveP).Cmp(big.NewInt(1)) == 0
 }
 
 // printAllowList writes one device per line, npub<TAB>mesh address<TAB>name,

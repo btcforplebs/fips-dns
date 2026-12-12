@@ -601,8 +601,10 @@ netns	ports	127.0.0.1:${PIHOLE_ADMIN_PORT:-8053}:80/tcp
 netns	networks	net
 netns	cap_add	NET_ADMIN
 netns	sysctls	net.ipv6.conf.all.disable_ipv6
-netns	volumes	./cfg/fips/fips.d:/etc/fips/fips.d:ro
-netns	volumes	read_only=true;source=./cfg/fips/fips.d;target=/etc/fips/fips.d;type=bind
+netns	volumes	./cfg/fips/fips.d:/etc/fips/fips.d
+netns	volumes	source=./cfg/fips/fips.d;target=/etc/fips/fips.d;type=bind
+netns	volumes	./cfg:/etc/fips-dns:ro
+netns	volumes	read_only=true;source=./cfg;target=/etc/fips-dns;type=bind
 fips	network_mode	service:netns
 fips	cap_add	NET_ADMIN
 fips	cap_add	NET_RAW

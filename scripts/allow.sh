@@ -5,9 +5,10 @@
 #   bash scripts/allow.sh remove <npub>       stop allowing it
 #   bash scripts/allow.sh list                npub, mesh address, name
 #
-# The hub keeps the list in cfg/allow.list and writes the firewall drop-in
-# cfg/fips/fips.d/dns-allow.nft from it; the namespace owner reloads the
-# firewall within 2 seconds. Same as the dashboard's Devices section.
+# The hub keeps the list in cfg/allow.list; the namespace owner writes the
+# firewall drop-in cfg/fips/fips.d/dns-allow.nft from it and reloads within
+# 2 seconds. Same as the dashboard's Devices section. ./fips-dns does the
+# same without the hub, and also on a host node (scripts/install-host.sh).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-}" in

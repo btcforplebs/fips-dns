@@ -1,0 +1,196 @@
+#!/bin/sh
+# fips-dns: which devices may use this server for DNS over the FIPS mesh.
+#
+#   fips-dns allow <npub> [name]     let a device in (its FIPS app's key, from
+#                                    the app's Home screen: Copy). A
+#                                    fips:npub1...?name=... link works too.
+#   fips-dns remove <npub|name|address>
+#   fips-dns list                    npub, mesh address, name, and whether the
+#                                    firewall lets it in right now
+#
+# The list lives in cfg/allow.list next to this script. fips/allow-apply.sh
+# makes the firewall follow it: on a host node (FIPS_DNS_MODE=host in .env)
+# this runs it straight away with ufw; in the Docker stack the netns
+# container picks the change up within 2 seconds. Either way this waits until
+# the firewall shows the change, and says so if it doesn't.
+set -u
+
+die() { echo "fips-dns: $*" >&2; exit 1; }
+
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
+done
+STACK=$(cd "$(dirname "$self")" && pwd)
+LIST=${FIPS_DNS_ALLOW_LIST:-$STACK/cfg/allow.list}
+APPLY="$STACK/fips/allow-apply.sh"
+
+MODE=${FIPS_DNS_MODE:-}
+if [ -z "$MODE" ] && [ -f "$STACK/.env" ]; then
+  MODE=$(sed -n 's/^FIPS_DNS_MODE=//p' "$STACK/.env" | tail -n 1 | tr -d "'\"")
+fi
+[ -n "$MODE" ] || MODE=docker
+NETNS=${FIPS_DNS_NETNS_CONTAINER:-fips-dns-netns}
+
+# allow-apply, where it can see the list and the firewall.
+apply() {
+  if [ "$MODE" = host ]; then
+    FIPS_DNS_ALLOW_LIST=$LIST "$APPLY" "$@"
+  else
+    docker exec -i "$NETNS" fips-dns-allow-apply "$@"
+  fi
+}
+
+usage() { sed -n '4,10p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# A fips: link's query value, %XX decoded.
+urldecode() {
+  printf '%s' "$1" | tr '+' ' ' | awk '{
+    s = $0; out = ""
+    while (match(s, /%[0-9A-Fa-f][0-9A-Fa-f]/)) {
+      h = toupper(substr(s, RSTART + 1, 2))
+      n = (index("0123456789ABCDEF", substr(h, 1, 1)) - 1) * 16 + index("0123456789ABCDEF", substr(h, 2, 1)) - 1
+      out = out substr(s, 1, RSTART - 1) sprintf("%c", n); s = substr(s, RSTART + 3)
+    }
+    printf "%s", out s }'
+}
+
+lock() {
+  i=0
+  until mkdir "$LIST.lock" 2>/dev/null; do
+    i=$((i + 1))
+    [ $i -lt 50 ] || die "the allow list is locked ($LIST.lock). If nothing else is editing it, remove that folder."
+    sleep 0.1
+  done
+  trap 'rmdir "$LIST.lock" 2>/dev/null' EXIT INT TERM
+}
+
+# Replace the list with stdin, atomically, keeping its mode.
+write_list() {
+  tmp="$LIST.tmp.$$"
+  cat > "$tmp" && chmod 0644 "$tmp" && mv -f "$tmp" "$LIST" || { rm -f "$tmp"; die "couldn't write $LIST"; }
+}
+
+# Wait until the address is (want=1) or isn't (want=0) let in.
+await() { # addr want
+  i=0
+  while :; do
+    if apply --applied 2>/dev/null | grep -qx "$1"; then has=1; else has=0; fi
+    [ $has = "$2" ] && return 0
+    i=$((i + 1))
+    [ $i -lt 12 ] || return 1
+    sleep 0.5
+  done
+}
+
+push() { # make the firewall follow now (host mode), then wait for addr
+  if [ "$MODE" = host ]; then
+    apply --once --force || echo "fips-dns: the firewall didn't take the change (see above)." >&2
+  fi
+  if await "$1" "$2"; then
+    [ "$2" = 1 ] && echo "The firewall lets it in now." || echo "The firewall no longer lets it in."
+  else
+    echo "fips-dns: the list is saved, but the firewall doesn't show it yet." >&2
+    [ "$MODE" = host ] && echo "  Check: systemctl status fips-dns-allow; ufw status" >&2 ||
+      echo "  Check: docker compose logs netns" >&2
+    return 1
+  fi
+}
+
+cmd_allow() {
+  [ $# -ge 1 ] || usage
+  key=$1; shift
+  name="$*"
+  case $key in
+    fips:*|FIPS:*)
+      rest=${key#*:}
+      key=${rest%%\?*}
+      if [ -z "$name" ] && [ "$rest" != "$key" ]; then
+        q=${rest#*\?}
+        for kv in $(printf '%s' "$q" | tr '&' ' '); do
+          case $kv in name=*) name=$(urldecode "${kv#name=}") ;; esac
+        done
+      fi ;;
+  esac
+  key=$(printf '%s' "$key" | tr 'A-Z' 'a-z')
+  name=$("$APPLY" --clean-name "$name")
+  addr=$(apply --address "$key") || die "that isn't a device key. Paste the npub1... from the FIPS app's Home screen (Copy)."
+  lock
+  if [ -f "$LIST" ] && awk -v k="$key" -v a="$addr" '$1 == k || $1 == a { found = 1 } END { exit !found }' "$LIST"; then
+    echo "Already allowed: $addr  $(awk -v k="$key" -v a="$addr" '$1 == k || $1 == a { $1 = ""; sub(/^ /, ""); print; exit }' "$LIST")"
+    push "$addr" 1
+    return
+  fi
+  {
+    if [ -s "$LIST" ]; then
+      cat "$LIST"
+      [ -z "$(tail -c 1 "$LIST")" ] || echo
+    else
+      echo "# fips-dns allow list: devices that may use this server for DNS."
+      echo "# One per line: <npub> <name>. Lines starting with # are ignored."
+      echo "# Change it with: fips-dns allow / fips-dns remove."
+    fi
+    echo "$key${name:+ $name}"
+  } | write_list
+  echo "Allowed: ${name:-(no name)}  $addr"
+  push "$addr" 1
+}
+
+cmd_remove() {
+  [ $# -ge 1 ] || usage
+  want="$*"
+  [ -f "$LIST" ] || die "nothing is allowed yet ($LIST doesn't exist)."
+  lock
+  low=$(printf '%s' "$want" | tr 'A-Z' 'a-z')
+  # Match the key or address in the first field, else the whole name.
+  hits=$(awk -v w="$low" '
+    /^[[:space:]]*(#|$)/ { next }
+    { id = tolower($1); n = $0; sub(/^[[:space:]]*[^[:space:]]+[[:space:]]*/, "", n); sub(/[[:space:]]+$/, "", n) }
+    id == w { print NR; next }
+    tolower(n) == w { print NR }' "$LIST")
+  count=$(printf '%s' "$hits" | grep -c .)
+  [ "$count" -ge 1 ] || die "no device matches '$want'. See: fips-dns list"
+  [ "$count" -eq 1 ] || die "$count devices are named '$want'; remove one by its npub (fips-dns list)."
+  line=$(sed -n "${hits}p" "$LIST")
+  # The address it had, so we can watch it leave the firewall.
+  id=$(printf '%s\n' "$line" | awk '{ print tolower($1) }')
+  case $id in
+    npub1*) addr=$(apply --address "$id" 2>/dev/null) ;;
+    *) addr=$id ;;
+  esac
+  awk -v n="$hits" 'NR != n' "$LIST" | write_list
+  echo "Removed: $line"
+  [ -z "$addr" ] && return 0
+  # Still let in through another line (the same device listed twice)?
+  if apply --resolve | cut -f1 | grep -qx "$addr"; then
+    echo "Note: $addr is still on the list on another line."
+    return 0
+  fi
+  push "$addr" 0
+}
+
+cmd_list() {
+  [ -f "$LIST" ] || { echo "Nobody is allowed yet. Add a device: fips-dns allow npub1... \"name\"" >&2; return 0; }
+  resolved=$(apply --resolve) || die "couldn't read the allow list"
+  applied=$(apply --applied 2>/dev/null)
+  [ -n "$resolved" ] || { echo "Nobody is allowed yet. Add a device: fips-dns allow npub1... \"name\"" >&2; return 0; }
+  printf '%s\n' "$resolved" | while IFS= read -r row; do
+    a=$(printf '%s' "$row" | cut -f1)
+    n=$(printf '%s' "$row" | cut -f2)
+    id=$(printf '%s' "$row" | cut -f3)
+    if printf '%s\n' "$applied" | grep -qx "$a"; then on=yes; else on=NO; fi
+    [ "$id" = "$a" ] && id="(address only)"
+    printf '%-4s %-39s %-26s %s\n' "$on" "$a" "${n:-(no name)}" "$id"
+  done | { echo "LIVE ADDRESS                                 NAME                       KEY"; cat; }
+}
+
+[ $# -ge 1 ] || usage
+cmd=$1; shift
+case $cmd in
+  allow|add) cmd_allow "$@" ;;
+  remove|rm) cmd_remove "$@" ;;
+  list|ls) cmd_list ;;
+  -h|--help|help) usage ;;
+  *) usage ;;
+esac
