@@ -114,13 +114,6 @@ func main() {
 	if a.enabled() {
 		log.Printf("hub: home-network access on (published on %s), pages need the hub password", env("HUB_BIND", "127.0.0.1"))
 	}
-	// A list edited by hand takes effect now, not at the next edit.
-	if changed, err := syncNFT(cfg.cfgDir); err != nil {
-		log.Printf("hub: writing the DNS firewall file: %v", err)
-	} else if changed {
-		log.Printf("hub: rewrote %s from %s", nftPath(cfg.cfgDir), allowPath(cfg.cfgDir))
-	}
-
 	log.Printf("hub: listening on %s", cfg.listen)
 	server := &http.Server{
 		Addr:              cfg.listen,
@@ -399,7 +392,7 @@ func buildAlerts(p page, listErr error, nftStale bool) []alert {
 	}
 	if nftStale {
 		out = append(out, alert{Level: "warn", Title: "The firewall doesn't match the allow list yet.",
-			Detail: "It catches up the next time a device is added or removed, or when the hub restarts."})
+			Detail: "It catches up within a few seconds. If this stays, see: docker compose logs netns"})
 	}
 	if len(p.Bad) > 0 {
 		out = append(out, alert{Level: "warn", Title: "Some lines in allow.list were skipped.",

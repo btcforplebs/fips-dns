@@ -51,5 +51,11 @@ jobs:
         run: bash scripts/lib/test-libs.sh
       - name: Low-memory swap offer
         run: bash scripts/test-low-memory.sh
+      - name: Allow list with real nft and ufw (fips-dns CLI, allow-apply)
+        run: |
+          sudo apt-get install -y -q nftables ufw
+          sudo bash scripts/test-allow.sh
       - name: Shell syntax
-        run: for f in scripts/*.sh scripts/lib/*.sh fips/netns.sh unbound/*.sh; do bash -n "$f" || exit 1; done
+        run: |
+          for f in scripts/*.sh scripts/lib/*.sh fips/netns.sh unbound/*.sh; do bash -n "$f" || exit 1; done
+          for f in fips/netns.sh fips/allow-apply.sh fips-dns; do sh -n "$f" && dash -n "$f" || exit 1; done

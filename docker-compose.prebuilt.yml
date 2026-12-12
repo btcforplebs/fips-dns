@@ -16,18 +16,9 @@
 # Otherwise, and when FIPS_DNS_BUILD_FROM_SOURCE=1, it builds them from
 # source as before. Delete this file to make every install build from source.
 services:
-  netns:
+  unbound:
     build: !reset null
-    image: ghcr.io/btcforplebs/fips-dns-fips:fips-6e44e88b7f89-ctx-2569a15fdf68@sha256:de3e7bacc29a7725c38654eb2b068b8d5ec26f45dade4f6a2707049ac1edbf0b
-  fips:
-    build: !reset null
-    image: ghcr.io/btcforplebs/fips-dns-fips:fips-6e44e88b7f89-ctx-2569a15fdf68@sha256:de3e7bacc29a7725c38654eb2b068b8d5ec26f45dade4f6a2707049ac1edbf0b
-  hub:
-    build: !reset null
-    image: ghcr.io/btcforplebs/fips-dns-hub:hub-ctx-39b9ea2baaf5@sha256:80e10a33bffd31eb42b1d2e521599449412e9d13665e2e35c47b931a99caf015
-  dns-lan:
-    build: !reset null
-    image: ghcr.io/btcforplebs/fips-dns-hub:hub-ctx-39b9ea2baaf5@sha256:80e10a33bffd31eb42b1d2e521599449412e9d13665e2e35c47b931a99caf015
+    image: ghcr.io/btcforplebs/fips-dns-unbound:unbound-ctx-dcf008ac6a66@sha256:151d4e9b85065f81409bb25fd68ccb376c3acc084aa4ca0602a88e9cc56b85d1
   docs:
     build: !reset null
     image: ghcr.io/btcforplebs/fips-dns-docs:docs-ctx-bf98cdac380f@sha256:6acdf9d48d63700026da3241b40432ccf26fab165979ec79fd81b331643fd2f7

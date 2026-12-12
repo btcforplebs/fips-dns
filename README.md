@@ -185,10 +185,15 @@ Adding a device takes five steps:
    `fips-dns` folder:
 
    ```bash
-   bash scripts/allow.sh add npub1... "My phone"
-   bash scripts/allow.sh list
-   bash scripts/allow.sh remove npub1...
+   ./fips-dns allow npub1... "My phone"     # or a fips:npub1...?name=... link
+   ./fips-dns list                          # LIVE yes = the firewall lets it in
+   ./fips-dns remove "My phone"             # by name, npub or mesh address
    ```
+
+   It waits until the firewall shows the change. The list is
+   `cfg/allow.list` (`<npub> <name>` per line; a line can also start with a
+   device's exact mesh address `fd…` when you don't have its npub).
+   `bash scripts/allow.sh add|list|remove` still works too.
 
 5. **Check it works.** Browse a little on the device, then open Pi-hole on
    the server (`http://localhost:8053/admin`) and look for the device's

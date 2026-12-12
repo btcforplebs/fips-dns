@@ -41,32 +41,37 @@ func TestParseKeepsCommentsAndSkipsBadLines(t *testing.T) {
 	}
 }
 
-func TestRenderNFT(t *testing.T) {
-	empty := string(renderNFT(allowList{}))
-	if strings.Contains(empty, "define") || strings.Contains(empty, "accept") {
-		t.Fatalf("empty list must have comments only:\n%s", empty)
+func TestNFTInSync(t *testing.T) {
+	dir := t.TempDir()
+	l := parseAllowList([]byte(testNpub(t, 1) + " Phone\nFD99::1 by address\n"))
+	if len(l.Entries) != 1 || len(l.AddrOnly) != 1 || len(l.Bad) != 0 {
+		t.Fatalf("parsed %+v", l)
 	}
-	for _, line := range strings.Split(strings.TrimSpace(empty), "\n") {
-		if !strings.HasPrefix(line, "#") {
-			t.Fatalf("non-comment line in the empty file: %q", line)
-		}
+	if !nftInSync(dir, allowList{}) {
+		t.Fatal("no file and an empty list should agree")
 	}
-	l := parseAllowList([]byte(testNpub(t, 1) + " Phone\n" + testNpub(t, 2) + " Bad\nname\x7fé\n"))
-	got := string(renderNFT(l))
-	want := fmt.Sprintf("define fips_dns_clients = { %s, %s }\n"+
-		"ip6 saddr $fips_dns_clients udp dport 53 accept\n"+
-		"ip6 saddr $fips_dns_clients tcp dport 53 accept\n", testAddr(t, 1), testAddr(t, 2))
-	if !strings.HasSuffix(got, want) || !strings.HasPrefix(got, "# GENERATED") {
-		t.Fatalf("got:\n%s\nwant suffix:\n%s", got, want)
+	if nftInSync(dir, l) {
+		t.Fatal("no file yet, but the list has devices")
 	}
-	for _, c := range got {
-		if c > 0x7e {
-			t.Fatalf("non-ASCII in the nft file:\n%s", got)
-		}
+	os.MkdirAll(filepath.Dir(nftPath(dir)), 0o755)
+	// What fips/allow-apply.sh writes.
+	file := "# GENERATED\n#   x  Phone\ndefine fips_dns_clients = { " + testAddr(t, 1) + ", fd99::1 }\n" +
+		"ip6 saddr $fips_dns_clients udp dport 53 accept\n"
+	os.WriteFile(nftPath(dir), []byte(file), 0o644)
+	if !nftInSync(dir, l) {
+		t.Fatal("file matches the list")
+	}
+	os.WriteFile(nftPath(dir), []byte("define fips_dns_clients = { "+testAddr(t, 1)+" }\n"), 0o644)
+	if nftInSync(dir, l) {
+		t.Fatal("file lacks the address line")
+	}
+	os.WriteFile(nftPath(dir), []byte("# nobody\n"), 0o644)
+	if !nftInSync(dir, allowList{}) || nftInSync(dir, l) {
+		t.Fatal("comments-only file = nobody")
 	}
 }
 
-func TestAddRemoveWritesBothFiles(t *testing.T) {
+func TestAddRemoveEditsTheList(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(allowPath(dir), []byte("# kept\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -85,15 +90,11 @@ func TestAddRemoveWritesBothFiles(t *testing.T) {
 	if string(data) != want {
 		t.Fatalf("allow.list:\n%s\nwant:\n%s", data, want)
 	}
-	for _, p := range []string{allowPath(dir), nftPath(dir)} {
-		fi, err := os.Stat(p)
-		if err != nil || fi.Mode().Perm() != 0o644 {
-			t.Fatalf("%s: %v %v, want mode 0644", p, fi.Mode(), err)
-		}
+	if fi, err := os.Stat(allowPath(dir)); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("allow.list: %v %v, want mode 0644", fi.Mode(), err)
 	}
-	nft, _ := os.ReadFile(nftPath(dir))
-	if !strings.Contains(string(nft), testAddr(t, 1)+", "+testAddr(t, 2)) {
-		t.Fatalf("nft:\n%s", nft)
+	if _, err := os.Stat(nftPath(dir)); !os.IsNotExist(err) {
+		t.Fatalf("the hub must not write the firewall file (netns does): %v", err)
 	}
 	if _, err := removeDevice(dir, testNpub(t, 1)); err != nil {
 		t.Fatal(err)
@@ -107,10 +108,6 @@ func TestAddRemoveWritesBothFiles(t *testing.T) {
 	data, _ = os.ReadFile(allowPath(dir))
 	if string(data) != "# kept\n" {
 		t.Fatalf("after removing all: %q", data)
-	}
-	nft, _ = os.ReadFile(nftPath(dir))
-	if strings.Contains(string(nft), "define") {
-		t.Fatalf("empty list still defines a set:\n%s", nft)
 	}
 	left, _ := filepath.Glob(filepath.Join(dir, ".*tmp*"))
 	left2, _ := filepath.Glob(filepath.Join(dir, "fips", "fips.d", ".*tmp*"))
@@ -133,19 +130,8 @@ func TestConcurrentAddsAllLand(t *testing.T) {
 	}
 	wg.Wait()
 	l, _ := readAllowList(dir)
-	if len(l.Entries) != 20 || !nftInSync(dir, l) {
-		t.Fatalf("%d entries, nft in sync %v", len(l.Entries), nftInSync(dir, l))
-	}
-}
-
-func TestSyncNFTFollowsHandEdits(t *testing.T) {
-	dir := t.TempDir()
-	os.WriteFile(allowPath(dir), []byte(testNpub(t, 3)+" Laptop\n"), 0o644)
-	if changed, err := syncNFT(dir); err != nil || !changed {
-		t.Fatalf("first sync: %v %v", changed, err)
-	}
-	if changed, err := syncNFT(dir); err != nil || changed {
-		t.Fatalf("second sync: %v %v", changed, err)
+	if len(l.Entries) != 20 {
+		t.Fatalf("%d entries", len(l.Entries))
 	}
 }
 

@@ -44,7 +44,8 @@ RUN apt-get update \
     && mkdir -p /run/fips /etc/fips/fips.d /usr/share/fips-dns
 COPY --from=builder /tmp/fips /tmp/fipsctl /usr/local/bin/
 # Upstream's default-deny firewall for fips0, exactly as the pinned commit
-# ships it. It includes /etc/fips/fips.d/*.nft, where the hub writes the
-# allow list (dns-allow.nft).
+# ships it. It includes /etc/fips/fips.d/*.nft, where allow-apply.sh writes
+# the allow list (dns-allow.nft).
 COPY --from=source /src/fips/packaging/common/fips.nft /usr/share/fips-dns/fips.nft
 COPY --chmod=0755 netns.sh /usr/local/bin/fips-dns-netns
+COPY --chmod=0755 allow-apply.sh /usr/local/bin/fips-dns-allow-apply
