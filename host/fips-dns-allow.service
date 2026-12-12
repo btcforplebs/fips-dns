@@ -1,0 +1,19 @@
+# fips-dns host mode: keeps ufw in step with the allow list.
+# Installed by scripts/install-host.sh, with @STACK@ replaced by the stack
+# folder. `fips-dns allow/remove` also apply at once; this catches hand edits
+# of cfg/allow.list and repairs rules changed behind its back (every minute).
+# It only ever adds or deletes ufw rules commented "fips-dns allow".
+[Unit]
+Description=fips-dns: firewall follows the DNS allow list
+After=network-online.target ufw.service
+Wants=network-online.target
+
+[Service]
+Environment=FIPS_DNS_ALLOW_LIST=@STACK@/cfg/allow.list
+Environment=FIPS_DNS_BACKEND=ufw
+ExecStart=@STACK@/fips/allow-apply.sh --watch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,115 @@
+# Unbound for host mode, Lite profile (docker-compose.host.yml): the only
+# resolver, answering devices on the mesh directly. scripts/install-host.sh
+# writes cfg/unbound-lite.conf from this file, with @NODE_ADDR@ replaced by
+# this node's mesh address (fipsctl address). It listens there and nowhere
+# else: never on :: or 0.0.0.0, which on the host network would include the
+# public interface. ufw (fips-dns-allow.service) decides which devices may
+# ask; access-control below is a second fence that refuses anything outside
+# the mesh. The rest is unbound/unbound.conf as it is.
+server:
+    interface: @NODE_ADDR@
+    port: 53
+    # fips0 can come up after Unbound; bind the address before it exists.
+    ip-freebind: yes
+    do-ip6: yes
+    prefer-ip6: no
+    access-control: 0.0.0.0/0 refuse
+    access-control: ::/0 refuse
+    access-control: fd00::/8 allow
+    # .fips names come from the node's own resolver on loopback, and they
+    # answer with fd00::/8 addresses, so rebind protection must let them be.
+    do-not-query-localhost: no
+    private-domain: "fips"
+    domain-insecure: "fips"
+
+stub-zone:
+    name: "fips."
+    stub-addr: 127.0.0.1@5354
+
+# ---- from unbound/unbound.conf ----
+server:
+    do-ip4: yes
+    do-udp: yes
+    do-tcp: yes
+    # Docker's bridge network has no IPv6 route. With do-ip6 on, Unbound tries
+    # AAAA glue, times out, marks those servers down in its infra cache and
+    # returns SERVFAIL for zones whose servers it now thinks are unreachable.
+
+    # Loopback only. Unbound shares the namespace owner's network namespace
+    # with Pi-hole, its only client, which asks 127.0.0.1#5335.
+
+    username: "unbound"
+    directory: "/etc/unbound"
+    chroot: ""
+    pidfile: ""
+    use-syslog: no
+    logfile: ""
+
+    # Enough logging to catch a failure the next time it happens: every
+    # SERVFAIL is logged with the name and the reason.
+    verbosity: 1
+    log-servfail: yes
+    val-log-level: 2
+
+    auto-trust-anchor-file: "/var/lib/unbound/root.key"
+
+    hide-identity: yes
+    hide-version: yes
+    harden-glue: yes
+    harden-dnssec-stripped: yes
+    harden-referral-path: no
+    qname-minimisation: yes
+    use-caps-for-id: no
+    edns-buffer-size: 1232
+
+    # Keep probing servers marked down instead of answering SERVFAIL from the
+    # infra cache until it expires (the "wedge" until restart pattern).
+    infra-keep-probing: yes
+    infra-host-ttl: 300
+
+    prefetch: yes
+    prefetch-key: yes
+    # Two threads are plenty: answering ~3,500 cached queries a second used
+    # under 12% CPU, and the busiest mesh device peaks near 14 a second. The
+    # slab counts are set to match it (each must be a power of two). The whole
+    # live process sits near 30 MB. The caps are doubled anyway so a busy
+    # network keeps more answers warm; memory grows only as entries arrive.
+    num-threads: 2
+    msg-cache-slabs: 2
+    rrset-cache-slabs: 2
+    infra-cache-slabs: 2
+    key-cache-slabs: 2
+    so-reuseport: yes
+    msg-cache-size: 64m
+    rrset-cache-size: 128m
+
+    # Answer names that cannot exist straight from validated NSEC records
+    # already in cache (RFC 8198), with no trip upstream.
+    aggressive-nsec: yes
+
+    # Serve-stale (RFC 8767), only as a fallback. Unbound tries the real
+    # servers first and hands out an expired answer only if no fresh one has
+    # arrived after 1.8 s, with a 30 s TTL so clients ask again soon. Nothing
+    # older than an hour past its TTL is served. Only answers that already
+    # passed validation are in the cache, so this never serves a bogus answer.
+    # But for up to that hour it can serve a record its owner has since
+    # changed or revoked, and only while the real servers cannot be reached.
+    # Stale answers would hide a broken resolver from any check that asks for
+    # a fixed name. So both unbound/healthcheck.sh (the container health
+    # check) and scripts/healthcheck.sh (the acceptance checks) resolve a
+    # brand-new random name, which never comes from cache.
+    serve-expired: yes
+    serve-expired-ttl: 3600
+    serve-expired-client-timeout: 1800
+    serve-expired-reply-ttl: 30
+
+    # DNS rebind protection: an outside name may not answer with a private IP.
+    private-address: 10.0.0.0/8
+    private-address: 172.16.0.0/12
+    private-address: 192.168.0.0/16
+    private-address: 169.254.0.0/16
+    private-address: fd00::/8
+    private-address: fe80::/10
+    # IPv4-mapped IPv6 (::ffff:10.0.0.1 and friends). do-ip6: no does not stop
+    # AAAA answers, so without this a private IPv4 can arrive dressed as IPv6.
+    private-address: ::ffff:0:0/96

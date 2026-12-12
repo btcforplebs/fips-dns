@@ -497,8 +497,11 @@ if [[ "$mode" == rendered ]]; then
   render_to "$loaded" \
     || fail "the files compose auto-loads: $render_err"
 else
-  cat $compose_files > "$loaded"
-  read -r want < <(cat $compose_files | wc -c) || want=
+  # docker-compose.host.yml is never loaded with these: it is its own stack
+  # (host mode), checked on its own at the end.
+  autoloaded=$(grep -vx 'docker-compose.host.yml' <<<"$compose_files")
+  cat $autoloaded > "$loaded"
+  read -r want < <(cat $autoloaded | wc -c) || want=
   read -r got < <(wc -c <"$loaded") || got=
   [[ "$want" =~ ^[0-9]+$ && "$got" =~ ^[0-9]+$ && "$want" -eq "$got" ]] \
     || fail "the concatenation of the compose files this gate reads is short"
@@ -627,12 +630,32 @@ docs	ports	127.0.0.1:${DOCS_PORT:-8081}:80
 docs	networks	default
 ALLOW
 )
+# Host mode (docker-compose.host.yml, scripts/install-host.sh) is a stack of
+# its own on the host network, beside a native FIPS node: its own short list.
+# No ports (nothing is published; host network) and no other mounts.
+surface_allowed_host=$(cat <<'ALLOW'
+unbound	network_mode	host
+pihole	network_mode	host
+pihole	volumes	source=pihole-config;target=/etc/pihole;type=volume;volume={}
+pihole	volumes	pihole-config:/etc/pihole
+unbound-lite	network_mode	host
+unbound-lite	volumes	read_only=true;source=./cfg/unbound-lite.conf;target=/etc/unbound/unbound.conf;type=bind
+unbound-lite	volumes	read_only=true;source=./cfg/unbound-lite.conf;target=/etc/unbound/unbound.conf;type=bind;bind={}
+unbound-lite	volumes	./cfg/unbound-lite.conf:/etc/unbound/unbound.conf:ro
+ALLOW
+)
+host_cf=docker-compose.host.yml
+host_yaml=
+grep -Fqx -- "$host_cf" <<<"$compose_files" && host_yaml=$(yaml "$host_cf")
 surface_files="$loaded"
 for cf in $compose_files; do surface_files+=" $(yaml "$cf")"; done
 for f in $surface_files; do
+  rules=$surface_allowed
+  [[ -n "$host_yaml" && "$f" == "$host_yaml" ]] && rules=$surface_allowed_host
   while IFS=$'\t' read -r s k v; do
     case "$s" in
       netns|fips|unbound|pihole|hub|dns-lan|docs) ;;
+      unbound-lite) [[ "$rules" == "$surface_allowed_host" ]] || { fail "service unbound-lite belongs in $host_cf only"; continue; } ;;
       @network:net|@network:default)
         case "$k" in driver|internal|ipam|name) ;; *) fail "network ${s#@network:} sets $k, which this gate has no rule for (enable_ipv6 would give the bridge an address [::] listeners answer on)" ;; esac
         continue ;;
@@ -640,11 +663,11 @@ for f in $surface_files; do
       *) fail "a compose file defines service $s, which this gate has no rule for"; continue ;;
     esac
     case "$k" in
-      build|cap_add|command|container_name|depends_on|devices|entrypoint|environment|healthcheck|hostname|image|init|logging|network_mode|networks|ports|profiles|restart|sysctls|volumes) ;;
+      build|cap_add|command|container_name|depends_on|devices|entrypoint|environment|healthcheck|hostname|image|init|logging|mem_limit|network_mode|networks|ports|profiles|restart|sysctls|volumes) ;;
       *) fail "$s sets $k, a service key this gate has no rule for" ;;
     esac
     [[ -z "$v" ]] && continue
-    grep -Fqx -- "$s	$k	$v" <<<"$surface_allowed" \
+    grep -Fqx -- "$s	$k	$v" <<<"$rules" \
       || fail "$s $k '$v' is not one this gate allows (bind mounts, published ports, network_mode, networks, devices and capabilities are default-deny)"
   done < <(sed "s|$root/|./|g" "$f" | surface /dev/stdin)
 done
@@ -718,6 +741,54 @@ for s in fips unbound pihole; do
   surface /dev/stdin <"$loaded" | grep -Fqx "$s	network_mode	service:netns" \
     || fail "$s must set network_mode: service:netns in the compose files the installer loads"
 done
+
+# Host mode (docker-compose.host.yml): the same Pi-hole values as above, held
+# exactly, for its own stack. Pi-hole listens on fips0 only (and lo), the admin
+# page on loopback only, Unbound behind it on loopback. Lite's Unbound listens
+# on the node's mesh address only: never ::, which on the host network
+# includes the public interface.
+if [[ -n "$host_yaml" ]]; then
+  hp=$(awk '/^  pihole:[[:space:]]*$/ { inp = 1; next } inp && /^  [^[:space:]#]/ { inp = 0 } inp' "$host_yaml")
+  for want in 'FTLCONF_dns_listeningMode NONE' 'FTLCONF_ntp_ipv4_active false' 'FTLCONF_ntp_ipv6_active false' \
+              'FTLCONF_ntp_sync_active false' 'FTLCONF_dns_rateLimit_count 5000' 'FTLCONF_dns_rateLimit_interval 60' \
+              'FTLCONF_webserver_port 127.0.0.1:8053' 'FTLCONF_dns_upstreams 127.0.0.1#5335' \
+              'FTLCONF_misc_dnsmasq_lines interface=fips0;bind-dynamic;server=/fips/127.0.0.1#5354'; do
+    read -r key val <<<"$want"
+    grep -Eq "^[[:space:]]*(-[[:space:]]*)?${key}[[:space:]]*[:=][[:space:]]*[\"']?${val}[\"']?[[:space:]]*(#.*)?$" <<<"$hp" \
+      || fail "$host_cf: pihole must set $key to exactly $val"
+  done
+  while IFS= read -r k; do
+    case "$k" in
+      FTLCONF_webserver_api_pwhash|FTLCONF_dns_upstreams|FTLCONF_dns_listeningMode|FTLCONF_dns_dnssec|\
+      FTLCONF_ntp_ipv4_active|FTLCONF_ntp_ipv6_active|FTLCONF_ntp_sync_active|FTLCONF_dns_rateLimit_count|\
+      FTLCONF_dns_rateLimit_interval|FTLCONF_webserver_port|FTLCONF_misc_dnsmasq_lines) ;;
+      *) fail "$host_cf: pihole sets $k, an FTL setting this gate has no rule for" ;;
+    esac
+  done < <(sed -nE "s/^[[:space:]]*(-[[:space:]]*)?[\"']?(FTLCONF_[A-Za-z0-9_]+).*/\\2/p" "$host_yaml" | sort -u)
+  grep -Eq '^[[:space:]]+env_file[[:space:]]*:' "$host_yaml" && fail "$host_cf: a service uses env_file:, whose contents this gate does not read"
+  for s in unbound pihole unbound-lite; do
+    blk=$(awk -v s="$s" '$0 == "  " s ":" { a = 1; next } a && /^  [^[:space:]#]/ { a = 0 } a' "$host_yaml")
+    [[ -n "$blk" ]] || { fail "$host_cf: no $s service"; continue; }
+    grep -Eq '^    network_mode: "?host"?$' <<<"$blk" || fail "$host_cf: $s must set network_mode: host"
+    if [[ "$mode" == rendered ]]; then
+      lg=$(awk '/^    logging:/ { l = 1; next } l && /^    [^[:space:]]/ { l = 0 } l' <<<"$blk")
+      grep -qx '      driver: json-file' <<<"$lg" && grep -Eq '^        max-size:' <<<"$lg" && grep -Eq '^        max-file:' <<<"$lg" \
+        || fail "$host_cf: $s must cap its log (json-file, max-size, max-file)"
+    else
+      grep -qx '    logging: \*logging' <<<"$blk" || fail "$host_cf: $s must set logging: *logging"
+    fi
+  done
+  lite=host/unbound-lite.conf.in
+  if [[ -f "$lite" ]]; then
+    [[ "$(grep -E '^[[:space:]]*interface:' "$lite")" == '    interface: @NODE_ADDR@' ]] \
+      || fail "$lite must have exactly one interface line, 'interface: @NODE_ADDR@' (the node's mesh address)"
+    [[ "$(grep -E '^[[:space:]]*access-control:' "$lite" | tr -s ' ')" == "$(printf ' access-control: 0.0.0.0/0 refuse\n access-control: ::/0 refuse\n access-control: fd00::/8 allow')" ]] \
+      || fail "$lite: access-control must be exactly: refuse 0.0.0.0/0 and ::/0, allow fd00::/8"
+    grep -Eq '^[[:space:]]*forward-zone:' "$lite" && fail "$lite: no forward-zone (Unbound resolves itself; a forward sends every query to a third party)"
+  else
+    fail "$host_cf is tracked but $lite is not"
+  fi
+fi
 
 # The prebuilt override (optional). It may do one thing: swap the services of
 # some or all of the images the stack builds from source for one ready-made

@@ -91,6 +91,23 @@ set -euo pipefail
 
 die() { printf '\n%s\n' "$*" >&2; exit 1; }
 
+# --host-node: a server that already runs FIPS natively (fips.service,
+# fips0), such as a droplet. Unpacks as usual, then hands over to
+# scripts/install-host.sh (Pi-hole + Unbound beside the node, ufw as the
+# gate, no FIPS container, no hub). --full (default) or --lite. Other
+# arguments are ignored, as they always were.
+host_node=0
+host_args=()
+for arg in "$@"; do
+  case "$arg" in
+    --host-node) host_node=1 ;;
+    --full|--lite) host_args+=("$arg") ;;
+  esac
+done
+if [[ $host_node == 0 && ${#host_args[@]} -gt 0 ]]; then
+  die "--full and --lite go with --host-node (bash install.sh --host-node --lite)."
+fi
+
 # Linux only: offer to install Docker Engine when it is missing, the way
 # Docker documents it for the Debian family (Debian, Ubuntu, Linux Mint,
 # Raspberry Pi OS and their relatives): Docker's own apt repository, signed
@@ -240,6 +257,10 @@ if [[ -n "$kept_yaml" ]]; then
   rm -f "$kept_yaml"
 fi
 cd fips-dns
+
+if [[ $host_node == 1 ]]; then
+  exec bash scripts/install-host.sh "${host_args[@]}"
+fi
 
 if [[ ! -f .env ]]; then
   echo

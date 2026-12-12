@@ -1,0 +1,99 @@
+name: fips-dns
+
+# Host mode (scripts/install-host.sh): for a server that already runs FIPS
+# natively (systemd fips.service, fips0), such as a cloud droplet. No netns,
+# fips or hub containers: this file only adds DNS beside the node, on the
+# host network. It never reads or changes the node's config.
+#
+#   full (default)  Pi-hole on fips0 (blocking, query log) in front of
+#                   Unbound on 127.0.0.1:5335. ~25 MB idle.
+#   lite            Unbound alone, answering on the node's own mesh address
+#                   (never ::, which in host mode would include the public
+#                   interface). ~15 MB idle. cfg/unbound-lite.conf is written
+#                   by the installer from host/unbound-lite.conf.in.
+#
+# Who may ask: the host's ufw, kept in step with cfg/allow.list by
+# fips-dns-allow.service (fips/allow-apply.sh, ufw backend). ufw drops
+# incoming by default, so a device not on the list gets no answer.
+#
+# The installer writes COMPOSE_FILE and COMPOSE_PROFILES into .env, so plain
+# `docker compose ps|logs` work in this folder.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  unbound:
+    build:
+      context: ./unbound
+    container_name: fips-dns-unbound
+    logging: *logging
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 512m
+    profiles: ["full"]
+    healthcheck:
+      # A brand-new name each time, so the cache can't answer it.
+      test: ["CMD-SHELL", "l=$$(od -An -N8 -tx1 /dev/urandom | tr -d ' \\n'); drill -p 5335 @127.0.0.1 hc-$$l.com A | grep -Eq 'rcode: (NXDOMAIN|NOERROR)'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  pihole:
+    image: pihole/pihole:2026.10.0@sha256:d34134716fc32038b052a8674c7c6879e0ff21f0e6d8af345166fffa2c27c113
+    container_name: fips-dns-pihole
+    logging: *logging
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 512m
+    profiles: ["full"]
+    depends_on: [unbound]
+    environment:
+      TZ: ${TZ:-UTC}
+      FTLCONF_webserver_api_pwhash: ${PIHOLE_PWHASH:?set PIHOLE_PWHASH in .env (scripts/install-host.sh does)}
+      # Admin page on this machine's loopback only (ssh -L 8053:127.0.0.1:8053).
+      FTLCONF_webserver_port: "127.0.0.1:8053"
+      FTLCONF_dns_upstreams: "127.0.0.1#5335"
+      # Listens on fips0 only (dnsmasq always adds lo); .fips names go to the
+      # node's own resolver on 127.0.0.1:5354.
+      FTLCONF_dns_listeningMode: NONE
+      FTLCONF_misc_dnsmasq_lines: "interface=fips0;bind-dynamic;server=/fips/127.0.0.1#5354"
+      FTLCONF_dns_dnssec: "true"
+      FTLCONF_dns_rateLimit_count: "5000"
+      FTLCONF_dns_rateLimit_interval: "60"
+      FTLCONF_ntp_ipv4_active: "false"
+      FTLCONF_ntp_ipv6_active: "false"
+      FTLCONF_ntp_sync_active: "false"
+    volumes:
+      - pihole-config:/etc/pihole
+    healthcheck:
+      test: ["CMD-SHELL", "dig +short +time=2 +tries=1 @127.0.0.1 pi.hole >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 2
+      start_period: 30s
+
+  unbound-lite:
+    build:
+      context: ./unbound
+    container_name: fips-dns-unbound-lite
+    logging: *logging
+    restart: unless-stopped
+    network_mode: host
+    mem_limit: 256m
+    profiles: ["lite"]
+    volumes:
+      - ./cfg/unbound-lite.conf:/etc/unbound/unbound.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "l=$$(od -An -N8 -tx1 /dev/urandom | tr -d ' \\n'); drill -p 53 @${FIPS_DNS_NODE_ADDR:?} hc-$$l.com A | grep -Eq 'rcode: (NXDOMAIN|NOERROR)'"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  pihole-config:
