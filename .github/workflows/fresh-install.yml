@@ -49,6 +49,11 @@ jobs:
           bash scripts/healthcheck.sh --disruptive
           bash scripts/test-restart-recovery.sh
           bash scripts/test-mesh-e2e.sh
+      - name: Unbound heals itself (stuck Unbound restarts, a network fault does not)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/home/fips-dns"
+          bash scripts/test-unbound-selfheal.sh
       - name: Uninstall leaves nothing behind
         run: |
           set -euo pipefail

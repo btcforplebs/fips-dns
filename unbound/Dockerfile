@@ -14,6 +14,7 @@ RUN apk add --no-cache unbound=1.25.2-r1 drill=1.8.4-r0 \
 
 COPY unbound.conf /etc/unbound/unbound.conf
 COPY --chmod=0755 entrypoint.sh healthcheck.sh /usr/local/bin/
+COPY roots.sh /usr/local/lib/fips-dns/roots.sh
 
 EXPOSE 5335/udp 5335/tcp
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

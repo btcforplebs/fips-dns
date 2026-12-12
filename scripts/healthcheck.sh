@@ -185,8 +185,12 @@ fi
 if fresh_ "$UNBOUND_IP"; then
   ok "Unbound resolves a never-seen name (a live lookup, not the cache)"
 else
+  # Unbound's own health check says whether the network or Unbound is at
+  # fault (unbound/healthcheck.sh asks the root servers directly) and heals
+  # a stuck Unbound by itself; show its latest verdict.
+  verdict=$(docker inspect -f '{{range .State.Health.Log}}{{.Output}}{{"\n"}}{{end}}' "$UNBOUND" 2>/dev/null | grep -v '^$' | tail -n1)
   bad "Unbound cannot resolve a never-seen name — recursion is broken" \
-      "cached names can still answer for up to an hour (serve-expired)"
+      "cached names can still answer for up to an hour (serve-expired)${verdict:+; its health check: $verdict}"
 fi
 
 head_ "Layer 1 — DNSSEC validation"
