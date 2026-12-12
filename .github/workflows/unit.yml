@@ -51,6 +51,8 @@ jobs:
         run: bash scripts/lib/test-libs.sh
       - name: Low-memory swap offer
         run: bash scripts/test-low-memory.sh
+      - name: fips-dns CLI help, addr, status (stubbed)
+        run: bash scripts/test-cli.sh
       - name: Allow list with real nft and ufw (fips-dns CLI, allow-apply)
         run: |
           sudo apt-get install -y -q nftables ufw
