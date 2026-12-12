@@ -72,7 +72,7 @@ else
   addr=$(bash scripts/allow.sh list | awk -v n="$npub" '$1 == n { print $2 }')
   seen=0
   for _ in $(seq 1 10); do grep -qF "$addr" <<<"$(table)" && { seen=1; break; }; sleep 1; done
-  [[ "$seen" == 1 && -n "$addr" ]] && ok "an added device ($addr) is in the loaded table within 10 s" || bad "added device '$addr' never reached the loaded table"
+  [[ "$seen" == 1 && -n "$addr" ]] && ok "an added device ($addr) is in the loaded table within 10 s" || { bad "added device '$addr' never reached the loaded table"; docker logs "$NETNS" 2>&1 | tail -20; docker exec "$NETNS" sh -c 'ls -la /etc/fips-dns /etc/fips/fips.d; cat /etc/fips/fips.d/dns-allow.nft; FIPS_DNS_BACKEND=nft fips-dns-allow-apply --resolve' 2>&1 | tail -30; }
   bash scripts/allow.sh remove "$npub" >/dev/null || bad "allow.sh remove failed"
   gone=0
   for _ in $(seq 1 10); do grep -qF "$addr" <<<"$(table)" || { gone=1; break; }; sleep 1; done
