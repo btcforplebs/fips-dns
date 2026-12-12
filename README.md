@@ -188,9 +188,12 @@ dashboard. It never reads or changes `/etc/fips/fips.yaml` and never restarts
 `fips-dns allow` into `cfg/allow.list`, so nobody loses DNS. Then:
 
 ```bash
+fips-dns addr                          # this server's npub for friends' DNS override (+ QR)
+fips-dns status                        # node up?, DNS on fips0?, Full/Lite, how many allowed
 fips-dns allow npub1... "Sam's phone"
 fips-dns list
 fips-dns remove "Sam's phone"
+fips-dns help                          # every command
 ```
 
 `fips-dns` adds or deletes ufw rules for that device's mesh address on

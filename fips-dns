@@ -1,6 +1,12 @@
 #!/bin/sh
-# fips-dns: which devices may use this server for DNS over the FIPS mesh.
+# fips-dns: this server on the FIPS mesh, and which devices may use it for
+# DNS. `fips-dns help` (or no command) lists the commands.
 #
+#   fips-dns addr      this server's npub (what friends paste into the FIPS
+#                      app's DNS override) and mesh address, plus a QR of the
+#                      npub when qrencode is installed
+#   fips-dns status    FIPS node up?, DNS answering on fips0?, Full or Lite,
+#                      how many devices are allowed (exits 1 if not healthy)
 #   fips-dns allow <npub> [name]     let a device in (its FIPS app's key, from
 #                                    the app's Home screen: Copy). A
 #                                    fips:npub1...?name=... link works too.
@@ -32,6 +38,9 @@ if [ -z "$MODE" ] && [ -f "$STACK/.env" ]; then
 fi
 [ -n "$MODE" ] || MODE=docker
 NETNS=${FIPS_DNS_NETNS_CONTAINER:-fips-dns-netns}
+FIPSC=${FIPS_DNS_FIPS_CONTAINER:-fips-dns}
+FIPSCTL=${FIPS_DNS_FIPSCTL:-fipsctl}
+IFACE=${FIPS_DNS_IFACE:-fips0}
 
 # allow-apply, where it can see the list and the firewall.
 apply() {
@@ -42,7 +51,108 @@ apply() {
   fi
 }
 
-usage() { sed -n '4,10p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+help() {
+  cat <<'HELP'
+fips-dns: this server's DNS over the FIPS mesh.
+
+  fips-dns addr                    this server's npub (friends paste it into DNS override), mesh address, QR
+  fips-dns status                  FIPS node up?, DNS answering on fips0?, Full/Lite, how many allowed
+  fips-dns allow <npub> [name]     let a device use this server for DNS (a fips:npub1...?name= link works too)
+  fips-dns remove <npub|name|addr> stop letting a device in
+  fips-dns list                    allowed devices: in the firewall now?, mesh address, name, npub
+  fips-dns help                    this list
+HELP
+}
+usage() { help >&2; exit 2; }
+
+# fipsctl where the node runs: on this host, or in the stack's fips container.
+fipsctl_() {
+  if [ "$MODE" = host ]; then "$FIPSCTL" "$@"; else docker exec "$FIPSC" fipsctl "$@"; fi
+}
+
+# A top-level string or number from `fipsctl show status` (pretty JSON, one
+# key per line at two spaces; nested objects sit deeper and never match).
+status_field() { # json key
+  printf '%s\n' "$1" | sed -n 's/^  "'"$2"'": "\{0,1\}\([^",]*\)"\{0,1\},\{0,1\}$/\1/p' | head -n 1
+}
+
+# This node: sets NODE_STATUS (the JSON, empty when the daemon doesn't
+# answer), NODE_NPUB and NODE_ADDR. With the daemon down, the npub comes from
+# the key file it wrote and the address from `fipsctl address` (no daemon).
+node_info() {
+  NODE_STATUS=$(fipsctl_ show status 2>/dev/null </dev/null) || NODE_STATUS=
+  NODE_NPUB=$(status_field "$NODE_STATUS" npub)
+  NODE_ADDR=$(status_field "$NODE_STATUS" ipv6_addr)
+  if [ -z "$NODE_NPUB" ]; then
+    if [ "$MODE" = host ]; then pub=${FIPS_DNS_NODE_PUB:-/etc/fips/fips.pub}
+    else pub=${FIPS_DNS_NODE_PUB:-$STACK/cfg/fips/fips.pub}; fi
+    NODE_NPUB=$(tr -d ' \r\n' < "$pub" 2>/dev/null) || NODE_NPUB=
+    case $NODE_NPUB in npub1*) ;; *) NODE_NPUB= ;; esac
+  fi
+  if [ -z "$NODE_ADDR" ] && [ -n "$NODE_NPUB" ]; then
+    NODE_ADDR=$(fipsctl_ address "$NODE_NPUB" 2>/dev/null </dev/null | tr -d ' \r\n') || NODE_ADDR=
+  fi
+}
+
+cmd_addr() {
+  node_info
+  [ -n "$NODE_NPUB" ] || die "can't find this server's FIPS key. Is the FIPS node running? (fips-dns status)"
+  echo "npub:    $NODE_NPUB"
+  echo "address: ${NODE_ADDR:-(unknown: the FIPS node is not answering)}"
+  echo
+  echo "Friends paste the npub into their FIPS app's DNS override."
+  if command -v qrencode >/dev/null 2>&1; then
+    echo
+    qrencode -t UTF8 -m 2 "$NODE_NPUB" 2>/dev/null || true
+  fi
+}
+
+# Does DNS answer on the mesh address? (dig from where fips0 lives.)
+dns_answers() { # addr
+  if [ "$MODE" = host ]; then
+    dig +time=3 +tries=1 "@$1" example.com A 2>/dev/null
+  else
+    docker exec "$NETNS" dig +time=3 +tries=1 "@$1" example.com A 2>/dev/null
+  fi | grep -Eq 'status: (NOERROR|NXDOMAIN)'
+}
+
+running() { docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$1"; }
+
+cmd_status() {
+  node_info
+  rc=0
+  state=$(status_field "$NODE_STATUS" state)
+  tun=$(status_field "$NODE_STATUS" tun_state)
+  peers=$(status_field "$NODE_STATUS" peer_count)
+  if [ "$state" = running ]; then
+    echo "FIPS node:    up, ${peers:-0} peers, $IFACE ${tun:-state unknown}"
+  else
+    echo "FIPS node:    DOWN (fipsctl show status got no answer)"
+    if [ "$MODE" = host ]; then echo "  Check: systemctl status fips"; else echo "  Check: docker compose logs fips"; fi
+    rc=1
+  fi
+  if [ -z "$NODE_ADDR" ]; then
+    echo "DNS on $IFACE: unknown (no mesh address)"; rc=1
+  elif dns_answers "$NODE_ADDR"; then
+    echo "DNS on $IFACE: answering on [$NODE_ADDR]:53"
+  else
+    echo "DNS on $IFACE: NOT answering on [$NODE_ADDR]:53"
+    echo "  Check: cd $STACK && docker compose ps"
+    rc=1
+  fi
+  if running fips-dns-pihole; then echo "Profile:      Full (Pi-hole blocking + Unbound)"
+  elif running fips-dns-unbound-lite; then echo "Profile:      Lite (Unbound alone, no blocking)"
+  else echo "Profile:      unknown (neither Pi-hole nor unbound-lite is running)"; rc=1
+  fi
+  if [ -f "$LIST" ]; then
+    n=$(apply --resolve 2>/dev/null | grep -c '^fd') || n=0
+    live=$(apply --applied 2>/dev/null | grep -c '^fd') || live=0
+    echo "Allowed:      $n device(s), $live in the firewall now (fips-dns list)"
+  else
+    echo "Allowed:      nobody yet (fips-dns allow npub1... \"name\")"
+  fi
+  return $rc
+}
 
 # A fips: link's query value, %XX decoded.
 urldecode() {
@@ -188,9 +298,11 @@ cmd_list() {
 [ $# -ge 1 ] || usage
 cmd=$1; shift
 case $cmd in
+  addr|address) cmd_addr ;;
+  status) cmd_status ;;
   allow|add) cmd_allow "$@" ;;
   remove|rm) cmd_remove "$@" ;;
   list|ls) cmd_list ;;
-  -h|--help|help) usage ;;
-  *) usage ;;
+  -h|--help|help) help ;;
+  *) echo "fips-dns: unknown command '$cmd'" >&2; usage ;;
 esac
