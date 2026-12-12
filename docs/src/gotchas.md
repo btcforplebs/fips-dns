@@ -81,3 +81,30 @@ container image is pinned by digest for the same reason, and
 
 On a Mac or Windows server the stack only comes back after a reboot if
 Docker Desktop starts with it. Turn that on in Docker Desktop's settings.
+
+## Unbound logs "failed to get a delegation (eg. prime failure)"
+
+Unbound looks every name up starting from the internet's root DNS servers.
+That line means it could not reach them, so every lookup fails and the
+installer's last step (or `bash scripts/dns-check.sh`) shows ❌. It has two
+causes, and Unbound sorts them out by itself:
+
+- **The network can't reach the root servers** right now: Docker's network
+  still starting after an install or a reboot, an internet outage, or
+  something blocking DNS (port 53) to the internet, such as a VPN or
+  firewall app (Little Snitch, LuLu, a VPN client) or the router. Unbound
+  waits up to about a minute for the root servers before it starts, then
+  keeps serving names it already knows, and answers again by itself as soon
+  as they're reachable. Restarting it wouldn't help, so it doesn't.
+  `dns-check.sh` says which root server it tried and what came back. If it
+  stays this way, the network is blocking DNS: turn the VPN or firewall app
+  off, or allow Docker through it.
+- **The root servers answer but Unbound still fails**: Unbound itself is
+  stuck. Its health check (every 20 seconds) notices, clears Unbound's
+  server and failure caches, and if that's not enough, restarts it (at most
+  once every 5 minutes). `dns-check.sh` does the same on the spot. Nobody
+  needs to type anything; `docker compose logs unbound` shows a
+  `self-heal:` line saying what it did.
+
+Docker itself never restarts a container marked "unhealthy". That's why
+Unbound's health check does the restart.
