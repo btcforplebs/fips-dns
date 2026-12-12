@@ -58,4 +58,20 @@ jobs:
       - name: Shell syntax
         run: |
           for f in scripts/*.sh scripts/lib/*.sh fips/netns.sh unbound/*.sh; do bash -n "$f" || exit 1; done
+          python3 -m py_compile scripts/lib/test-fipsctl.py
           for f in fips/netns.sh fips/allow-apply.sh fips-dns; do sh -n "$f" && dash -n "$f" || exit 1; done
+
+  # Host mode as a droplet gets it, on a throwaway runner: the generated
+  # install.sh --host-node, real ufw, real Pi-hole and Unbound on the host
+  # network, a veth "fips0" with a client namespace asking over it.
+  host-node:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: ufw, dig
+        run: sudo apt-get update -q && sudo apt-get install -y -q ufw dnsutils
+      - name: install.sh --host-node (full, then lite) and the fips-dns CLI
+        run: sudo bash scripts/test-host-node.sh

@@ -167,6 +167,51 @@ Pi-hole's own admin page stays on the server only
 On a VPS, don't open the dashboard to the network. Reach it through SSH
 instead: see [Where to run it](docs/src/where-to-run.md#on-a-vps).
 
+### A server that already runs FIPS (host mode)
+
+A cloud server that is already a FIPS node (`fips.service`, `fips0`) gets
+DNS beside its node instead of a second one. Its firewall, ufw, is the gate:
+it must be active and drop incoming by default.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/btcforplebs/fips-dns/main/scripts/install.sh
+sudo bash install.sh --host-node            # Pi-hole + Unbound (blocking, query log)
+sudo bash install.sh --host-node --lite     # Unbound alone, no blocking
+```
+
+It unpacks into `./fips-dns`, backs up `/etc/ufw`, and starts the
+containers on the host network (`docker-compose.host.yml`): Pi-hole on
+`fips0` only, Unbound on loopback (or, `--lite`, Unbound alone on the node's
+mesh address, never on the public interface). No FIPS container and no
+dashboard. It never reads or changes `/etc/fips/fips.yaml` and never restarts
+`fips.service`. On a first run it adopts any ufw rules commented
+`fips-dns allow` into `cfg/allow.list`, so nobody loses DNS. Then:
+
+```bash
+fips-dns allow npub1... "Sam's phone"
+fips-dns list
+fips-dns remove "Sam's phone"
+```
+
+`fips-dns` adds or deletes ufw rules for that device's mesh address on
+port 53 and nothing else. `fips-dns-allow.service` keeps the rules in step
+with `cfg/allow.list` if it is edited by hand. Pi-hole's admin page is on
+the server's loopback: `ssh -L 8053:127.0.0.1:8053 root@<server>`, then
+`http://localhost:8053/admin`.
+
+### Where FIPS ends and DNS begins
+
+FIPS carries a lookup from the device to the server, encrypted, and stops
+there. From the server on it is ordinary DNS: Unbound asks the root, TLD and
+site name servers itself, in plain DNS, **from the server's own internet
+address**. So the IP that name servers and "which resolver am I using" tests
+(dnscheck.tools) see is the server's: a friend on your home server shows
+your home IP, and a friend on a rented server shows that server's IP. Point
+friends at a rented server, not your home. Unbound sends no part of the
+asker's own IP onward (no ECS). Whoever runs the server can read every
+allowed device's lookups in Pi-hole's log, so a friend on your server is
+trusting you with that. More in [Your IP address](docs/src/your-ip.md).
+
 ## Add a device
 
 Each device runs the FIPS app, which gives it its own key (an `npub1…` ID).
