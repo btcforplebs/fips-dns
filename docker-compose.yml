@@ -105,12 +105,21 @@ services:
     restart: unless-stopped
     network_mode: service:netns
     depends_on: [netns]
+    environment:
+      # The health check exits (and the restart policy rejoins) when the
+      # namespace owner was replaced and this namespace lost eth0.
+      UNBOUND_NETNS_JOINER: "1"
     healthcheck:
+      # Also the self-heal (unbound/healthcheck.sh): Docker never restarts an
+      # unhealthy container, so a stuck Unbound restarts itself when the root
+      # servers answer and it does not. The timeout covers the slowest path
+      # (Unbound, then the roots, then Unbound again). The start period covers
+      # entrypoint.sh waiting for the roots before Unbound starts.
       test: ["CMD", "/usr/local/bin/healthcheck.sh"]
-      interval: 30s
-      timeout: 10s
+      interval: 20s
+      timeout: 40s
       retries: 3
-      start_period: 20s
+      start_period: 120s
 
   pihole:
     image: pihole/pihole:2026.10.0@sha256:d34134716fc32038b052a8674c7c6879e0ff21f0e6d8af345166fffa2c27c113

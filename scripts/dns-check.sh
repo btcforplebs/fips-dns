@@ -36,13 +36,35 @@ answers() {
   echo ok
 }
 
-deadline=$((SECONDS + WAIT))
+# Unbound, behind Pi-hole, is what looks names up on the internet. When the
+# mesh address gives no answer, its own health check (unbound/healthcheck.sh)
+# says whether it is Unbound or the network: it asks the root servers
+# directly. A stuck Unbound (the roots answer, it does not) restarts right
+# there (--now), the same thing its health check does by itself within a
+# minute; a network that cannot reach the roots is said plainly below.
+unbound_why=""
+unbound_check() {
+  docker compose exec -T unbound /usr/local/bin/healthcheck.sh --now 2>&1 | grep -v '^$' | tail -n1
+}
+
+start=$SECONDS deadline=$((SECONDS + WAIT))
+healed=0
 ip="" mesh="not checked"
 while :; do
   ip=$(mesh_ip)
   if [[ -n "$ip" ]]; then
     mesh=$(answers "$ip")
     [[ "$mesh" == ok ]] && break
+    # Give a just-started stack 30 s, then ask Unbound once (and let a
+    # restart it triggers come back: one more minute).
+    if [[ "$mesh" == "no answer" && "$healed" == 0 ]] && (( SECONDS - start >= 30 )); then
+      healed=1
+      unbound_why=$(unbound_check)
+      if [[ "$unbound_why" == *"restarting it"* ]]; then
+        echo "   Unbound was stuck although the internet's root DNS servers answer; restarted it."
+        deadline=$((SECONDS + 60))
+      fi
+    fi
   else
     mesh="the FIPS tunnel (fips0) is not up yet, so this node has no mesh address"
   fi
@@ -56,9 +78,21 @@ if [[ "$mesh" == ok ]]; then
 else
   rc=1
   echo "❌ This server is NOT answering DNS on the FIPS mesh${ip:+ at $ip}: $mesh."
-  echo "   Devices that use it get no answers. Try, in the fips-dns folder:"
-  echo "     docker compose up -d && bash scripts/dns-check.sh"
-  echo "   If it still fails: bash scripts/healthcheck.sh"
+  [[ "$mesh" == "no answer" && "$healed" == 0 ]] && unbound_why=$(unbound_check)
+  if [[ "$unbound_why" == *"root DNS servers do not answer from this network"* ]]; then
+    echo "   Unbound cannot reach the internet's root DNS servers from this computer:"
+    reason=${unbound_why#*from this network either: }
+    echo "     ${reason%%. Not an Unbound fault*}"
+    echo "   That is the network, not fips-dns. Usual causes: a VPN or firewall app"
+    echo "   (Little Snitch, LuLu, a VPN client) or a router blocking DNS (port 53) to"
+    echo "   the internet. Fix that and it starts answering by itself within a minute;"
+    echo "   check again with: bash scripts/dns-check.sh"
+  else
+    [[ -n "$unbound_why" ]] && echo "   Unbound: $unbound_why"
+    echo "   Devices that use it get no answers. Try, in the fips-dns folder:"
+    echo "     docker compose up -d && bash scripts/dns-check.sh"
+    echo "   If it still fails: bash scripts/healthcheck.sh"
+  fi
 fi
 
 # The home network, only when dns-lan is on (scripts/dns-lan.sh). Asked from

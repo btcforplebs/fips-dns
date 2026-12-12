@@ -36,12 +36,14 @@ services:
     mem_limit: 512m
     profiles: ["full"]
     healthcheck:
-      # A brand-new name each time, so the cache can't answer it.
-      test: ["CMD-SHELL", "l=$$(od -An -N8 -tx1 /dev/urandom | tr -d ' \\n'); drill -p 5335 @127.0.0.1 hc-$$l.com A | grep -Eq 'rcode: (NXDOMAIN|NOERROR)'"]
-      interval: 30s
-      timeout: 10s
+      # A brand-new name each time, so the cache can't answer it; also the
+      # self-heal (unbound/healthcheck.sh): a stuck Unbound restarts itself
+      # when the root servers answer and it does not.
+      test: ["CMD", "/usr/local/bin/healthcheck.sh", "127.0.0.1", "5335"]
+      interval: 20s
+      timeout: 40s
       retries: 3
-      start_period: 20s
+      start_period: 120s
 
   pihole:
     image: pihole/pihole:2026.10.0@sha256:d34134716fc32038b052a8674c7c6879e0ff21f0e6d8af345166fffa2c27c113
@@ -89,11 +91,12 @@ services:
     volumes:
       - ./cfg/unbound-lite.conf:/etc/unbound/unbound.conf:ro
     healthcheck:
-      test: ["CMD-SHELL", "l=$$(od -An -N8 -tx1 /dev/urandom | tr -d ' \\n'); drill -p 53 @${FIPS_DNS_NODE_ADDR:?} hc-$$l.com A | grep -Eq 'rcode: (NXDOMAIN|NOERROR)'"]
-      interval: 30s
-      timeout: 10s
+      # Same check and self-heal as unbound above, on the node's mesh address.
+      test: ["CMD", "/usr/local/bin/healthcheck.sh", "${FIPS_DNS_NODE_ADDR:?}", "53"]
+      interval: 20s
+      timeout: 40s
       retries: 3
-      start_period: 20s
+      start_period: 120s
 
 volumes:
   pihole-config:

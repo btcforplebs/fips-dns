@@ -22,9 +22,3 @@ services:
   fips:
     build: !reset null
     image: ghcr.io/btcforplebs/fips-dns-fips:fips-6e44e88b7f89-ctx-c4bfd58f86d8@sha256:642eb0eea55b6594679631073ee609e293616e74d8e65641e34beef1bd7f2bed
-  unbound:
-    build: !reset null
-    image: ghcr.io/btcforplebs/fips-dns-unbound:unbound-ctx-dcf008ac6a66@sha256:151d4e9b85065f81409bb25fd68ccb376c3acc084aa4ca0602a88e9cc56b85d1
-  docs:
-    build: !reset null
-    image: ghcr.io/btcforplebs/fips-dns-docs:docs-ctx-bf98cdac380f@sha256:6acdf9d48d63700026da3241b40432ccf26fab165979ec79fd81b331643fd2f7
