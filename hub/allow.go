@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -349,10 +350,18 @@ func runAllow(args []string, cfgDir string, out, errOut io.Writer) int {
 		if len(args) != 1 {
 			return usage()
 		}
+		// Half of all 32-byte strings are not the x of a secp256k1 point,
+		// and FIPS (fipsctl address, the daemon) refuses those, so draw
+		// again until it is one.
 		var k [32]byte
-		if _, err := rand.Read(k[:]); err != nil {
-			fmt.Fprintln(errOut, err)
-			return 1
+		for {
+			if _, err := rand.Read(k[:]); err != nil {
+				fmt.Fprintln(errOut, err)
+				return 1
+			}
+			if onCurve(k) {
+				break
+			}
 		}
 		fmt.Fprintln(out, encodeNpub(k))
 		return 0
@@ -375,6 +384,26 @@ func runAllow(args []string, cfgDir string, out, errOut io.Writer) int {
 		return 0
 	}
 	return usage()
+}
+
+// secp256k1's field prime, p = 2^256 - 2^32 - 977.
+var curveP, _ = new(big.Int).SetString("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f", 16)
+
+// onCurve reports whether x is the x coordinate of a secp256k1 point, the
+// check FIPS makes on every key: x < p and x^3 + 7 is a square mod p
+// (Euler's criterion).
+func onCurve(x [32]byte) bool {
+	xi := new(big.Int).SetBytes(x[:])
+	if xi.Cmp(curveP) >= 0 {
+		return false
+	}
+	y2 := new(big.Int).Exp(xi, big.NewInt(3), curveP)
+	y2.Add(y2, big.NewInt(7)).Mod(y2, curveP)
+	if y2.Sign() == 0 {
+		return true
+	}
+	e := new(big.Int).Rsh(new(big.Int).Sub(curveP, big.NewInt(1)), 1)
+	return new(big.Int).Exp(y2, e, curveP).Cmp(big.NewInt(1)) == 0
 }
 
 // printAllowList writes one device per line, npub<TAB>mesh address<TAB>name,

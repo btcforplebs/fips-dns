@@ -72,7 +72,9 @@ is_addr() { printf '%s' "$1" | grep -Eqx 'fd[0-9a-f]{0,2}(:[0-9a-f]{0,4}){1,7}' 
 # One npub to its mesh address, or fail.
 address_of() {
   is_npub "$1" || return 1
-  a=$($FIPSCTL address "$1" 2>/dev/null | tr -d ' \r\n' | tr 'A-F' 'a-f') || return 1
+  # fipsctl also checks the key is a secp256k1 point, as the daemon does.
+  # stdin is /dev/null: resolve() reads the list on its stdin.
+  a=$($FIPSCTL address "$1" </dev/null 2>/dev/null | tr -d ' \r\n' | tr 'A-F' 'a-f') || return 1
   is_addr "$a" || return 1
   printf '%s\n' "$a"
 }

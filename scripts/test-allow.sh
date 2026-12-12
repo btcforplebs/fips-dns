@@ -80,11 +80,20 @@ def encode(key):
     if bits: v.append(acc << (5 - bits) & 31)
     hrp = "npub"; pm = polymod([ord(x) >> 5 for x in hrp] + [0] + [ord(x) & 31 for x in hrp] + v + [0] * 6) ^ 1
     return "npub1" + "".join(C[x] for x in v + [(pm >> 5 * (5 - i)) & 31 for i in range(6)])
-if sys.argv[1:2] == ["npub-of"]:
-    print(encode(hashlib.sha256(sys.argv[2].encode()).digest())); sys.exit(0)
+P = 2**256 - 2**32 - 977
+def on_curve(k):  # FIPS refuses an x that is not on secp256k1, so does this
+    x = int.from_bytes(k, "big")
+    return x < P and pow((x**3 + 7) % P, (P - 1) // 2, P) in (0, 1)
+if sys.argv[1:2] == ["npub-of"]:  # a valid test key, the same for the same seed
+    i = 0
+    while not on_curve(k := hashlib.sha256(f"{sys.argv[2]}/{i}".encode()).digest()): i += 1
+    print(encode(k)); sys.exit(0)
+if sys.argv[1:2] == ["npub-raw"]:  # any 32 bytes, valid key or not
+    print(encode(bytes.fromhex(sys.argv[2]))); sys.exit(0)
 if sys.argv[1:2] != ["address"] or len(sys.argv) != 3: sys.exit(2)
 k = decode(sys.argv[2])
-if k is None: print("invalid npub", file=sys.stderr); sys.exit(1)
+if k is None: print("error: invalid npub", file=sys.stderr); sys.exit(1)
+if not on_curve(k): print("error: invalid npub: malformed public key", file=sys.stderr); sys.exit(1)
 print(ipaddress.IPv6Address(b"\xfd" + hashlib.sha256(k).digest()[:15]).compressed)
 PY
 chmod +x "$tmp/bin/fipsctl"
@@ -95,6 +104,7 @@ addr() { fipsctl address "$1"; }
 A=$(npub phone-a); B=$(npub phone-b); S=$(npub stranger)
 AA=$(addr "$A"); BA=$(addr "$B"); SA=$(addr "$S")
 BROKEN=${A%?}q; [[ $BROKEN != "$A" ]] || BROKEN=${A%?}p
+OFFCURVE=$(fipsctl npub-raw 0000000000000000000000000000000000000000000000000000000000000005)
 
 export FIPS_DNS_STATE_DIR=$tmp/state FIPS_DNS_FIPSCTL=fipsctl
 APPLY=$ROOT/fips/allow-apply.sh
@@ -119,6 +129,7 @@ check "resolve: junk line skipped" grep -q "line 7 skipped" "$tmp/err"
 long=$("$APPLY" --clean-name "$(printf 'x%.0s' {1..100})")
 check "names cut to 64 characters" [ ${#long} -eq 64 ]
 check "--address refuses a broken key" bash -c "! '$APPLY' --address '$BROKEN' 2>/dev/null"
+check "--address refuses a key that is not a curve point" bash -c "! '$APPLY' --address '$OFFCURVE' 2>/dev/null"
 check "--address refuses a hosts-file name" bash -c "! '$APPLY' --address localhost 2>/dev/null"
 
 echo "== nft backend"

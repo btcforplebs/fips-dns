@@ -41,6 +41,21 @@ func TestParseKeepsCommentsAndSkipsBadLines(t *testing.T) {
 	}
 }
 
+func TestOnCurve(t *testing.T) {
+	// The droplet node's key (a real one) is a point; x = 5 is not
+	// (5^3 + 7 = 132 is not a square mod p); x = p is out of range.
+	real, err := decodeNpub("npub1emh5ltshpq4fc304pm8gl7pxtfmpqqgz2xcm8kqm4mxwlde7zupqgrma73")
+	if err != nil || !onCurve(real) {
+		t.Fatalf("a real key is not on the curve: %v", err)
+	}
+	var five, p [32]byte
+	five[31] = 5
+	curveP.FillBytes(p[:])
+	if onCurve(five) || onCurve(p) {
+		t.Fatal("off-curve x accepted")
+	}
+}
+
 func TestNFTInSync(t *testing.T) {
 	dir := t.TempDir()
 	l := parseAllowList([]byte(testNpub(t, 1) + " Phone\nFD99::1 by address\n"))
@@ -170,6 +185,13 @@ func TestAllowCLI(t *testing.T) {
 	code, out, _ = run("example-npub")
 	if _, _, err := meshAddr(strings.TrimSpace(out)); code != 0 || err != nil || strings.Count(out, "\n") != 1 {
 		t.Fatalf("example-npub: %d %q %v", code, out, err)
+	}
+	for i := 0; i < 20; i++ {
+		_, o, _ := run("example-npub")
+		k, err := decodeNpub(strings.TrimSpace(o))
+		if err != nil || !onCurve(k) {
+			t.Fatalf("example-npub made %q, which FIPS would refuse (not a curve point)", o)
+		}
 	}
 	if code, _, _ := run("frob"); code != 2 {
 		t.Fatal("unknown verb should be a usage error")
