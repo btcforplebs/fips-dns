@@ -201,8 +201,8 @@ func peersBlock(cfgDir string, fipsYAML []byte, stamp string) (string, error) {
 		return "", err
 	}
 	s := string(data)
-	if !strings.HasPrefix(s, "peers:") && !strings.Contains(s, "\npeers:") {
-		return "", fmt.Errorf("%s has no top-level peers: key", peersStarterRel)
+	if keys := topLevelKeys(s); len(keys) != 1 || keys[0] != "peers" {
+		return "", fmt.Errorf("%s must hold one top-level key, peers: (found %v)", peersStarterRel, keys)
 	}
 	if !nostr && strings.Contains(s, "via_nostr: true") {
 		return "", fmt.Errorf("%s uses via_nostr, but fips.yaml has Nostr rendezvous off: FIPS would refuse to start", peersStarterRel)
@@ -211,6 +211,32 @@ func peersBlock(cfgDir string, fipsYAML []byte, stamp string) (string, error) {
 		s += "\n"
 	}
 	return s, nil
+}
+
+// topLevelKeys lists the keys at column 0 of a YAML file, skipping comments,
+// blank lines and document markers. A starter file with anything besides
+// peers: would put a duplicate key into fips.yaml, and FIPS would refuse to
+// start after the key is already gone.
+func topLevelKeys(s string) []string {
+	var keys []string
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '#' || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "...") {
+			continue
+		}
+		k, _, _ := strings.Cut(line, ":")
+		keys = append(keys, strings.TrimSpace(k))
+	}
+	return keys
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // writeResetBackup puts every file in resetSaved that exists into
@@ -274,6 +300,11 @@ func writeResetBackup(cfgDir, stamp string) (string, error) {
 	}
 	if err := checkResetBackup(path, want); err != nil {
 		return "", fmt.Errorf("the backup %s did not read back: %w", rel, err)
+	}
+	// Flush the new directory entry too, so a power cut right after the key is
+	// removed can't lose the archive's name.
+	if err := syncDir(dir); err != nil {
+		return "", fmt.Errorf("the backup %s could not be flushed: %w", rel, err)
 	}
 	return rel, nil
 }
@@ -404,6 +435,18 @@ func (t *resetTracker) view(currentNpub string, now time.Time) *resetView {
 	return v
 }
 
+// resetAllowed: a reset needs a loopback Host AND a hub bound to loopback.
+// The Host header is chosen by the client, so on its own it proves nothing
+// once HUB_BIND opens the hub to the network: a signed-in LAN client can send
+// Host: localhost. RemoteAddr doesn't help either, since Docker NAT puts the
+// gateway address there. So with a network bind, reset is off for everyone.
+func (c config) resetAllowed(r *http.Request) bool {
+	if c.auth != nil && c.auth.remote {
+		return false
+	}
+	return loopbackHost(r.Host)
+}
+
 // serveReset: POST /reset with mode and the word RESET typed in confirm.
 // Only from this computer, never from the home network, even with a login:
 // a reset cuts every device off until it is set up again.
@@ -418,8 +461,8 @@ func (c config) serveReset(tmpl *template.Template) http.HandlerFunc {
 			p.Error = msg
 			render(w, tmpl, p, status)
 		}
-		if !loopbackHost(r.Host) {
-			fail(http.StatusForbidden, "Reset only works on this server itself, at http://localhost:8080.")
+		if !c.resetAllowed(r) {
+			fail(http.StatusForbidden, "Reset only works on this server itself, at http://localhost:8080, while the hub is not open to the home network (HUB_BIND).")
 			return
 		}
 		mode := resetMode(r.PostForm.Get("mode"))

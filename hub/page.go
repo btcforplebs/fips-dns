@@ -225,7 +225,14 @@ const pageHTML = `<!doctype html>
     </a>
   </div>
 
-  {{if not .Remote}}
+  {{if .ResetOffNetwork}}
+  <h2 id="reset">Reset this server</h2>
+  <div class="card reset">
+    <p class="detail">Reset is off while the hub is open to the home network (HUB_BIND). Set HUB_BIND back to
+      127.0.0.1 and restart the hub to use it.</p>
+  </div>
+  {{end}}
+  {{if .CanReset}}
   <h2 id="reset">Reset this server</h2>
   <div class="card reset">
     <p class="detail">Gives this server a new ID. Every device and friend using it loses DNS until they add the new ID

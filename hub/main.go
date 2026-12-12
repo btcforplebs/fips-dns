@@ -231,18 +231,20 @@ type page struct {
 	CheckName string
 
 	// Request-scoped, never part of /api/status.
-	CSRF          string      `json:"-"`
-	Remote        bool        `json:"-"` // the reader is on another computer
-	Login         bool        `json:"-"`
-	Error         string      `json:"-"`
-	Notice        string      `json:"-"`
-	ConfirmAdd    *deviceView `json:"-"`
-	ConfirmRemove *deviceView `json:"-"`
-	AddNpub       string      `json:"-"`
-	AddName       string      `json:"-"`
-	Reset         *resetView  `json:"-"` // the last reset, while this hub runs
-	Refresh       bool        `json:"-"` // reload by itself: waiting on a reset
-	GeneratedAt   string      `json:"-"`
+	CSRF            string      `json:"-"`
+	Remote          bool        `json:"-"` // the reader is on another computer
+	CanReset        bool        `json:"-"` // the reset form is offered (see resetAllowed)
+	ResetOffNetwork bool        `json:"-"` // local reader, but the hub is bound beyond loopback
+	Login           bool        `json:"-"`
+	Error           string      `json:"-"`
+	Notice          string      `json:"-"`
+	ConfirmAdd      *deviceView `json:"-"`
+	ConfirmRemove   *deviceView `json:"-"`
+	AddNpub         string      `json:"-"`
+	AddName         string      `json:"-"`
+	Reset           *resetView  `json:"-"` // the last reset, while this hub runs
+	Refresh         bool        `json:"-"` // reload by itself: waiting on a reset
+	GeneratedAt     string      `json:"-"`
 }
 
 func newMux(cfg config) http.Handler {
@@ -313,6 +315,8 @@ func (c config) hostAllowed(host string) bool {
 func (c config) viewer(p *page, r *http.Request) {
 	p.CSRF = c.csrfToken
 	p.Remote = !loopbackHost(r.Host)
+	p.CanReset = c.resetAllowed(r)
+	p.ResetOffNetwork = !p.Remote && !p.CanReset
 	p.Login = c.auth.enabled()
 	p.Reset = c.resets.view(p.Npub, time.Now())
 	p.Refresh = p.Reset != nil && p.Reset.Pending && !p.Reset.Stuck

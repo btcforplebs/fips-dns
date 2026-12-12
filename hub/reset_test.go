@@ -254,6 +254,19 @@ func TestResetPeersOverrideAndRefusal(t *testing.T) {
 		t.Fatal("refused reset asked for a restart")
 	}
 
+	// A starter file with a second top-level key would duplicate it in
+	// fips.yaml (Tron L3): refused, nothing changed.
+	dir, files = resetDir(t, yamlNoNostr)
+	os.WriteFile(filepath.Join(dir, peersStarterRel), []byte("# mine\n---\nnode:\n  persistent: true\n"+own), 0o644)
+	if _, err := doReset(dir, resetKeysPeers, time.Now()); err == nil || !strings.Contains(err.Error(), "one top-level key") {
+		t.Fatalf("want a refusal for an extra key, got %v", err)
+	}
+	for name, data := range files {
+		if b, _ := os.ReadFile(filepath.Join(dir, name)); string(b) != data {
+			t.Fatalf("refused reset changed %s", name)
+		}
+	}
+
 	// Rendezvous off, built-in set: only nodes with addresses, so FIPS starts.
 	dir, _ = resetDir(t, yamlNoNostr)
 	if _, err := doReset(dir, resetKeysPeers, time.Now()); err != nil {
@@ -357,5 +370,26 @@ func TestResetOnlyFromThisComputer(t *testing.T) {
 	tmpl.Execute(&b, p)
 	if strings.Contains(b.String(), `action="/reset"`) {
 		t.Fatal("reset form shown to the home network")
+	}
+
+	// Tron M1: the Host header is the client's choice. With the hub bound
+	// beyond loopback, a signed-in LAN client sending Host: localhost (and a
+	// matching Origin) is still refused, and the form is not offered.
+	r = httptest.NewRequest(http.MethodPost, "/reset", strings.NewReader(v.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Host = "localhost:8080"
+	r.Header.Set("Origin", "http://localhost:8080")
+	r.RemoteAddr = "192.168.1.77:51000"
+	rec = httptest.NewRecorder()
+	cfg.serveReset(tmpl)(rec, r)
+	if rec.Code != http.StatusForbidden || !exists(dir, "fips/fips.key") || exists(dir, resetBackupDir) {
+		t.Fatalf("reset with a spoofed Host on a network bind: %d", rec.Code)
+	}
+	p = cfg.buildPage(r.Context())
+	cfg.viewer(&p, r)
+	b.Reset()
+	tmpl.Execute(&b, p)
+	if strings.Contains(b.String(), `action="/reset"`) || !strings.Contains(b.String(), "Reset is off while the hub is open") {
+		t.Fatal("reset form offered on a network bind")
 	}
 }
