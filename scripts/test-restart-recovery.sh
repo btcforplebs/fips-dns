@@ -38,14 +38,21 @@ pihole_blocks() {
   docker compose logs --tail 30 netns fips pihole
   return 1
 }
+# Each joiner rejoins on its own next health check (every 15-20 s), so
+# Pi-hole answering first says nothing about Unbound: wait up to 60 s for all.
 same_ns() {
-  local owner c ns
-  owner=$(docker exec "$NETNS" readlink /proc/self/ns/net 2>/dev/null)
-  for c in fips-dns fips-dns-unbound fips-dns-pihole; do
-    ns=$(docker exec "$c" readlink /proc/self/ns/net 2>/dev/null)
-    [[ -n "$owner" && "$ns" == "$owner" ]] || { bad "$1: $c is not in the owner's namespace ($ns vs $owner)"; return 1; }
+  local owner c ns i
+  for i in $(seq 1 20); do
+    owner=$(docker exec "$NETNS" readlink /proc/self/ns/net 2>/dev/null)
+    for c in fips-dns fips-dns-unbound fips-dns-pihole; do
+      ns=$(docker exec "$c" readlink /proc/self/ns/net 2>/dev/null)
+      [[ -n "$owner" && "$ns" == "$owner" ]] || break
+    done
+    [[ -n "$owner" && "$ns" == "$owner" ]] && { ok "$1: fips, Unbound and Pi-hole are all in the owner's namespace"; return 0; }
+    sleep 3
   done
-  ok "$1: fips, Unbound and Pi-hole are all in the owner's namespace"
+  bad "$1: $c is not in the owner's namespace ($ns vs $owner)"
+  return 1
 }
 table() { docker exec "$NETNS" nft list table inet fips 2>/dev/null; }
 
